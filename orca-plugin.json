@@ -60,6 +60,22 @@
         "default": "responsible,accomplice"
       },
       {
+        "key": "view",
+        "title": "Как открывать агента",
+        "description": "Чат открывается через orca CLI и только для проектов на этом компьютере.",
+        "type": "string",
+        "enum": ["chat", "terminal"],
+        "enumLabels": ["Чат", "Терминал"],
+        "default": "chat"
+      },
+      {
+        "key": "orcaCli",
+        "title": "Путь к orca CLI",
+        "description": "Пусто — взять из запущенного приложения Orca.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "notify",
         "title": "Уведомления",
         "type": "string",

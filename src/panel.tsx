@@ -115,8 +115,10 @@ async function start() {
   set(starting, true)
   set(notice, null)
   try {
-    await plugin.request('task.start', { id: String(d.task.id), projectId: p.id, hostId: p.hostId }, { timeoutMs: 120_000 })
-    set(notice, { tone: 'success', text: `Создан worktree в «${p.name}», агент получил задачу`, at: Date.now() })
+    const r = await plugin.request('task.start', { id: String(d.task.id), projectId: p.id, hostId: p.hostId }, { timeoutMs: 120_000 })
+    const how = r.surface === 'chat' ? ' в чате' : ''
+    const text = `Создан worktree в «${p.name}», агент${how} получил задачу${r.note ? `. Внимание: ${r.note}` : ''}`
+    set(notice, { tone: 'success', text, at: Date.now() })
   } catch (e) {
     fail(message(e))
   } finally {

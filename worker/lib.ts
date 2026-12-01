@@ -75,8 +75,30 @@ export function statusWord(name: string | undefined): string {
   return (name && statusWords[name]) || name || ''
 }
 
-/** The first message the agent gets when a task is taken into work. */
-export function agentPrompt(t: Task, comments: Comment[]): string {
+/** Orca refuses longer prompts and notification titles (host API limits). */
+export const PROMPT_MAX = 4096
+const TITLE_MAX = 120
+
+/** s cut to at most max characters, ending with "…" when cut. */
+export function clip(s: string, max: number): string {
+  if (s.length <= max) return s
+  // Do not leave half of a surrogate pair (an emoji) before the ellipsis.
+  return s.slice(0, Math.max(0, max - 1)).replace(/[\uD800-\uDBFF]$/, '') + '…'
+}
+
+/** The task with its whole description and comments, for a file the agent reads
+ *  when they do not fit in the prompt. */
+export function fullTaskText(t: Task, comments: Comment[]): string {
+  const lines = [...taskHeader(t), '', 'Описание:', (t.description || '(нет описания)').trim()]
+  const human = comments.filter((c) => !c.system)
+  if (human.length) {
+    lines.push('', 'Комментарии в чате задачи:')
+    for (const c of human) lines.push('', `${c.author}, ${formatDate(c.date)}:`, c.text)
+  }
+  return lines.join('\n') + '\n'
+}
+
+function taskHeader(t: Task): string[] {
   const lines = [`Задача Битрикс24 #${t.id}: ${t.title}`, `Ссылка: ${t.url}`]
   if (t.deadline) lines.push(`Срок: ${formatDate(t.deadline)}`)
   const people = [
@@ -85,20 +107,51 @@ export function agentPrompt(t: Task, comments: Comment[]): string {
   ].filter(Boolean)
   if (people.length) lines.push(`Люди: ${people.join(', ')}`)
   if (t.group) lines.push(`Проект: ${t.group}`)
-  lines.push('', 'Описание:', (t.description || '(нет описания)').trim())
-  const human = comments.filter((c) => !c.system).slice(-10)
-  if (human.length) {
-    lines.push('', 'Последние комментарии в чате задачи:')
-    for (const c of human) lines.push(`- ${c.author}: ${c.text.replace(/\s+/g, ' ').slice(0, 500)}`)
-  }
-  lines.push(
-    '',
+  return lines
+}
+
+/** The first message the agent gets when a task is taken into work, at most
+ *  PROMPT_MAX characters. The newest comments take up to 40% of the room left
+ *  by the fixed lines, the description the rest. \`file\` holds the full text and
+ *  is named in the prompt when something had to be cut. */
+export function agentPrompt(t: Task, comments: Comment[], file?: string): { prompt: string; truncated: boolean } {
+  const header = clip(taskHeader(t).join('\n'), 1200)
+  const description = (t.description || '(нет описания)').trim()
+  const human = comments.filter((c) => !c.system)
+  const commentLines = human.slice(-10).map((c) => `- ${c.author}: ${clip(c.text.replace(/\s+/g, ' '), 500)}`)
+  const footer = [
     'Сделай эту задачу в текущем рабочем дереве. Сначала изучи код и предложи план, если задача неоднозначна.',
     `Если подключён MCP-сервер bitrix24: task_get с task_id ${t.id} даёт задачу целиком, ` +
       (t.chat_id ? `chat_history с dialog_id "chat${t.chat_id}" — обсуждение. ` : '') +
       'Писать в Битрикс24 без моего подтверждения не нужно.'
-  )
-  return lines.join('\n')
+  ].join('\n')
+  const cutNote = file
+    ? `Описание и комментарии здесь сокращены. Сначала прочитай полный текст: ${file}`
+    : 'Описание и комментарии здесь сокращены.'
+
+  const commentsTitle = 'Последние комментарии в чате задачи:'
+  // Section titles, blank lines and the note about cutting.
+  const frame = header.length + footer.length + cutNote.length + commentsTitle.length + 'Описание:'.length + 12
+  const room = Math.max(0, PROMPT_MAX - frame)
+
+  // Newest first until their share is used up; the description may leave more.
+  const share = Math.max(Math.floor(room * 0.4), room - description.length)
+  const kept: string[] = []
+  let used = 0
+  for (const line of [...commentLines].reverse()) {
+    if (used + line.length + 1 > share) break
+    kept.unshift(line)
+    used += line.length + 1
+  }
+  const body = clip(description, room - used)
+  const truncated =
+    body !== description || kept.length < human.length || human.slice(-10).some((c) => c.text.length > 500)
+
+  const lines = [header, '', 'Описание:', body]
+  if (kept.length) lines.push('', commentsTitle, ...kept)
+  if (truncated) lines.push('', cutNote)
+  lines.push('', footer)
+  return { prompt: clip(lines.join('\n'), PROMPT_MAX), truncated }
 }
 
 export type Notify = 'all' | 'important' | 'off'
@@ -150,6 +203,17 @@ export function notification(
   comment?: { author?: string; text: string } | null
 ): { title: string; body: string } {
   const title = `#${t.id} ${t.title}`
+  const n = notificationText(kind, t, title, fields, comment)
+  return { title: clip(n.title, TITLE_MAX), body: clip(n.body, 300) }
+}
+
+function notificationText(
+  kind: string,
+  t: Task,
+  title: string,
+  fields: string[],
+  comment?: { author?: string; text: string } | null
+): { title: string; body: string } {
   switch (kind) {
     case 'created':
       return { title: `Новая задача: ${title}`, body: t.creator ? `от ${t.creator}` : statusWord(t.status) }
@@ -161,7 +225,7 @@ export function notification(
     case 'comment':
       return {
         title: `Комментарий: ${title}`,
-        body: `${comment?.author ? comment.author + ': ' : ''}${stripBB(comment?.text ?? '')}`.slice(0, 300)
+        body: `${comment?.author ? comment.author + ': ' : ''}${stripBB(comment?.text ?? '')}`
       }
     default: {
       const parts = fields.map((f) => fieldWords[f] ?? f)

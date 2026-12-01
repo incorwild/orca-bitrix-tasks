@@ -54,7 +54,7 @@ declare module 'orca' {
     'task.seen': { input: { id: string }; output: null }
     'task.start': {
       input: { id: string; projectId: string; hostId?: string | null }
-      output: { workspaceId: string }
+      output: { workspaceId: string; surface?: 'chat' | 'terminal'; note?: string }
     }
     'projects.list': { input: Record<string, never>; output: Project[] }
     'token.save': { input: { token: string }; output: BridgeStatus }

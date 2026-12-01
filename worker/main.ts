@@ -1,7 +1,7 @@
 // The plugin's worker: keeps the task list in storage, follows b24bridge's
 // /events stream, shows notifications and the status bar count, and starts
 // an agent in a new worktree for a task.
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { BridgeStatus, Project, Task } from '../src/protocol.ts'
@@ -9,6 +9,7 @@ import {
   agentPrompt,
   applyChange,
   fitList,
+  fullTaskText,
   hasRole,
   notification,
   parseMessages,
@@ -17,6 +18,7 @@ import {
   workspaceName,
   type Notify
 } from './lib.ts'
+import { chatArgs, createChatWorktree, NoCliError, orcaCliPath } from './chat.ts'
 
 type Config = { url: string; token: string | null; roles: string; notify: Notify; agent: string }
 
@@ -318,18 +320,57 @@ export default async function activate(orca: OrcaWorkerApi) {
       const raw = await api<unknown>(`/chat/chat${task.chat_id}/messages?limit=30`, {}, cfg).catch(() => null)
       comments = raw ? parseMessages(raw) : []
     }
-    const r = await orca.host.call('workspace.create', {
-      projectId,
-      ...(hostId ? { hostId } : {}),
-      name: workspaceName(String(task.id), task.title),
-      agent: cfg.agent,
-      prompt: agentPrompt(task, comments),
-      open: true
-    })
+    // A long task does not fit in the prompt: leave the full text in a file
+    // the agent can read (only when the workspace is on this machine).
+    let { prompt, truncated } = agentPrompt(task, comments)
+    if (truncated && (!hostId || hostId === 'local')) {
+      const dir = `${homedir()}/.cache/orca-bitrix-tasks`
+      const file = `${dir}/task-${Number(task.id)}.md`
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        await writeFile(file, fullTaskText(task, comments), { mode: 0o600 })
+        prompt = agentPrompt(task, comments, file).prompt
+      } catch (e) {
+        orca.log(`task ${task.id}: full text not saved: ${e}`)
+      }
+    }
+    const settings = await orca.settings.get()
+    const name = workspaceName(String(task.id), task.title)
+    let started: { workspaceId: string; surface: 'chat' | 'terminal'; note?: string } | null = null
+    let note: string | undefined
+    // Chats open only for projects on this machine.
+    if (settings.view !== 'terminal' && (!hostId || hostId === 'local')) {
+      const cli = orcaCliPath(String(settings.orcaCli ?? ''), process.execPath)
+      try {
+        const r = await createChatWorktree(cli, chatArgs({ projectId, name, agent: cfg.agent, prompt }))
+        started = { workspaceId: r.worktreeId, surface: r.surface, note: r.note }
+      } catch (e) {
+        // Only when nothing ran may the terminal be tried instead.
+        if (!(e instanceof NoCliError)) throw e
+        orca.log(`chat: ${e.message}`)
+        note = `чат недоступен (${e.message}), открыт терминал`
+      }
+    }
+    if (!started) {
+      const r = await orca.host.call('workspace.create', {
+        projectId,
+        ...(hostId ? { hostId } : {}),
+        name,
+        agent: cfg.agent,
+        prompt,
+        open: true
+      })
+      started = { workspaceId: r.workspaceId, surface: 'terminal', note }
+    }
     const links = ((await orca.storage.get('workspaces')) as Record<string, string> | null) ?? {}
-    links[String(task.id)] = r.workspaceId
+    links[String(task.id)] = started.workspaceId
     await orca.storage.set('workspaces', links)
-    return { workspaceId: r.workspaceId }
+    // Panel answers are JSON: no undefined keys.
+    return {
+      workspaceId: started.workspaceId,
+      surface: started.surface,
+      ...(started.note ? { note: started.note } : {})
+    }
   })
 
   orca.panels.handle('token.save', async ({ token }) => {

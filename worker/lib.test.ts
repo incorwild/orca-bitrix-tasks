@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
+import { orcaCliPath } from './chat.ts'
 import type { Task } from '../src/protocol.ts'
-import { agentPrompt, applyChange, fitList, hasRole, notification, parseMessages, shouldNotify, SseParser, workspaceName } from './lib.ts'
+import { agentPrompt, applyChange, clip, fitList, fullTaskText, PROMPT_MAX, hasRole, notification, parseMessages, shouldNotify, SseParser, workspaceName } from './lib.ts'
 
 const task = (over: Record<string, unknown> = {}): Task => ({
   id: 42,
@@ -27,13 +28,14 @@ test('workspace names are branch-safe and transliterated', () => {
 })
 
 test('agent prompt carries the task, people and human comments', () => {
-  const s = agentPrompt(
+  const { prompt: s, truncated } = agentPrompt(
     task({ description: 'Не работает форма', creator: 'Анна', deadline: '2026-12-01T18:00:00+03:00' }),
     [
       { id: 1, author: 'Битрикс24', text: 'Срок изменён', date: '', system: true },
       { id: 2, author: 'Иван', text: 'Логи\nв приложении', date: '', system: false }
     ]
   )
+  assert.equal(truncated, false)
   assert.match(s, /#42: Починить вход/)
   assert.match(s, /постановщик Анна/)
   assert.match(s, /Не работает форма/)
@@ -104,4 +106,39 @@ test('the stored list fits in 256 KiB', () => {
   assert.ok(dropped > 0 && tasks.length + dropped === 300)
   assert.ok(new TextEncoder().encode(JSON.stringify(tasks)).length <= 20_000)
   assert.equal(tasks[0].id, 0, 'keeps the most recent (first) tasks')
+})
+
+test('a long task fits the prompt limit and keeps the newest comments', () => {
+  const t = task({ description: 'Описание. '.repeat(2000), title: 'Т'.repeat(300) })
+  const comments = Array.from({ length: 30 }, (_, i) => ({ id: i, author: 'Иван', text: `${i} ${'к'.repeat(900)}`, date: '', system: false }))
+  const { prompt, truncated } = agentPrompt(t, comments, '/tmp/task-42.md')
+  assert.equal(truncated, true)
+  assert.ok(prompt.length <= PROMPT_MAX, String(prompt.length))
+  assert.ok(prompt.includes('/tmp/task-42.md'))
+  assert.ok(prompt.includes('- Иван: 29 '), 'the newest comment')
+  assert.ok(prompt.includes('Описание. Описание.'))
+  assert.ok(prompt.endsWith('без моего подтверждения не нужно.'), 'the instructions survive')
+  const full = fullTaskText(t, comments)
+  assert.ok(full.includes('к'.repeat(900)) && full.includes('Описание. '.repeat(1999)))
+  // A short description leaves its room to the comments.
+  const few = agentPrompt(task({ description: 'коротко' }), comments)
+  assert.ok(few.prompt.length <= PROMPT_MAX && few.prompt.split('- Иван:').length - 1 >= 6)
+})
+
+test('clip and notification titles respect Orca limits', () => {
+  assert.equal(clip('abc', 3), 'abc')
+  assert.equal(clip('abcd', 3), 'ab…')
+  assert.equal(clip('a😀b', 3), 'a…')
+  const n = notification('updated', task({ title: 'д'.repeat(300) }), ['status'])
+  assert.ok(n.title.length <= 120 && n.body.length <= 300)
+})
+
+test('finds the CLI next to the app that runs the worker', () => {
+  assert.equal(orcaCliPath('', '/Applications/Orca.app/Contents/MacOS/Orca'), '/Applications/Orca.app/Contents/Resources/bin/orca')
+  assert.equal(
+    orcaCliPath('', '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper'),
+    '/Applications/Orca.app/Contents/Resources/bin/orca'
+  )
+  assert.equal(orcaCliPath('', '/usr/lib/orca/orca'), 'orca')
+  assert.equal(orcaCliPath(' /opt/orca ', '/x.app/Contents/MacOS/x'), '/opt/orca')
 })
