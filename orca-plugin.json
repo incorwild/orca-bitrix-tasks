@@ -1,0 +1,98 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "bitrix-tasks",
+  "name": "Bitrix24 Tasks",
+  "version": "0.1.0",
+  "description": "Задачи Битрикс24 в Orca через b24bridge: список, уведомления об изменениях и комментариях, запуск агента в новом worktree по задаче.",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tasks",
+        "title": "Задачи Битрикс24",
+        "icon": "check",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bitrix.refresh",
+        "title": "Битрикс24: обновить задачи"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tasks",
+        "icon": "check",
+        "text": "Б24",
+        "tooltip": "Задачи Битрикс24: нажмите, чтобы обновить",
+        "command": "bitrix.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "bridgeUrl",
+        "title": "Адрес b24bridge",
+        "description": "Где слушает мост (LISTEN_ADDR).",
+        "type": "string",
+        "default": "http://127.0.0.1:3077"
+      },
+      {
+        "key": "tokenFile",
+        "title": "Файл с API_TOKEN",
+        "description": "Отсюда берётся токен моста, если он не сохранён в панели.",
+        "type": "string",
+        "default": "~/.config/b24bridge/token"
+      },
+      {
+        "key": "roles",
+        "title": "Какие задачи показывать",
+        "type": "string",
+        "enum": ["responsible,accomplice", "responsible", "responsible,accomplice,auditor,creator"],
+        "enumLabels": ["Я ответственный или соисполнитель", "Только где я ответственный", "Все мои, включая наблюдаемые и поставленные"],
+        "default": "responsible,accomplice"
+      },
+      {
+        "key": "notify",
+        "title": "Уведомления",
+        "type": "string",
+        "enum": ["all", "important", "off"],
+        "enumLabels": ["Все изменения и комментарии", "Новые задачи, комментарии, смена статуса и срока", "Не показывать"],
+        "default": "important"
+      },
+      {
+        "key": "agent",
+        "title": "Агент для «Взять в работу»",
+        "description": "Имя агента Orca: claude, codex, opencode…",
+        "type": "string",
+        "default": "claude"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "bitrix24",
+        "command": "b24bridge",
+        "args": ["mcp"],
+        "env": {
+          "B24BRIDGE_URL": "http://127.0.0.1:3077"
+        }
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "notifications:show" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:launch" }
+  ]
+}

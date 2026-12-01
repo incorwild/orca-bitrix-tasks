@@ -1,0 +1,229 @@
+// The worker against a fake b24bridge on localhost: list, the /events
+// stream, notifications, the status bar and "take into work".
+import { createServer, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import * as main from './main.ts'
+
+const TOKEN = 'test-token-0123456789'
+
+function fakeBridge() {
+  let stream: ServerResponse | null = null
+  const seen: string[] = []
+  // While set, /tasks waits for it: lets a test deliver an event mid re-list.
+  let hold: Promise<void> | null = null
+  const task42 = {
+    id: 42, title: 'Починить вход', status: 'in_progress', chat_id: 420, responsible_id: 54,
+    url: 'https://p/t/42/', description: 'Форма падает', creator: 'Анна'
+  }
+  const srv = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`)
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) {
+      res.writeHead(401).end('{"error":"unauthorized"}')
+      return
+    }
+    const json = (v: unknown) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(v))
+    if (req.url?.startsWith('/tasks')) {
+      const h = hold
+      if (h) return void h.then(() => json({ tasks: [task42], portal: 'https://p', user_id: 54 }))
+      return json({ tasks: [task42], portal: 'https://p', user_id: 54 })
+    }
+    if (req.url === '/task/42') return json(task42)
+    if (req.url?.startsWith('/chat/chat420/messages'))
+      return json({ messages: [{ id: 1, author_id: 7, text: 'Смотри логи', date: 'd' }], users: [{ id: 7, name: 'Иван' }] })
+    if (req.url?.startsWith('/events')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(': connected\n\n')
+      stream = res
+      return
+    }
+    res.writeHead(404).end('{}')
+  })
+  return {
+    seen,
+    hold(p: Promise<void> | null) {
+      hold = p
+    },
+    events: () => seen.filter((x) => x.startsWith('GET /events')).length,
+    async listen() {
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+      return `http://127.0.0.1:${(srv.address() as AddressInfo).port}`
+    },
+    send(id: number, event: string, data: unknown) {
+      stream?.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+    },
+    connected: () => stream !== null,
+    close() {
+      stream?.end()
+      srv.closeAllConnections()
+      srv.close()
+    }
+  }
+}
+
+async function until(what: string, ok: () => boolean, ms = 3000) {
+  const end = Date.now() + ms
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((r) => setTimeout(r, 20))
+  }
+}
+
+test('lists tasks, follows events and starts an agent', async () => {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const host = mockHost({
+    settings: { bridgeUrl: url, notify: 'important', agent: 'claude' },
+    secrets: { token: TOKEN },
+    results: {
+      'project.list': { projects: [{ id: 'p1', name: 'site', kind: 'git', hostId: 'local', path: '/x' }], truncated: false },
+      'workspace.create': { workspaceId: 'ws-1' }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('the stream', bridge.connected)
+    const data = () => host.data().storage as Record<string, any>
+    assert.equal(data().tasks.length, 1)
+    assert.equal(data().status.state, 'online')
+
+    bridge.send(1, 'task.comment', {
+      kind: 'comment',
+      task: { id: 42, title: 'Починить вход', status: 'in_progress', chat_id: 420, url: 'u' },
+      comment: { author: 'Иван', text: '[B]глянь[/B]' }
+    })
+    await until('the notification', () => host.callsOf('notifications.show').length === 1)
+    assert.deepEqual(host.callsOf('notifications.show')[0], { title: 'Комментарий: #42 Починить вход', body: 'Иван: глянь' })
+    assert.deepEqual(data().unseen, ['42'])
+    assert.deepEqual(worker.posts.at(-1), { event: 'task.changed', payload: { id: '42', kind: 'comment' } })
+    const bar = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string }
+    assert.equal(bar.text, 'Б24 1 · 1 нов.')
+
+    // A title-only edit is not worth a notification in "important" mode.
+    bridge.send(2, 'task.updated', {
+      kind: 'updated', fields: ['title'],
+      task: { id: 42, title: 'Починить вход в ЛК', status: 'in_progress', url: 'u' }
+    })
+    await until('the rename', () => data().tasks[0].title === 'Починить вход в ЛК')
+    assert.equal(host.callsOf('notifications.show').length, 1)
+
+    await worker.request('task.seen', { id: '42' })
+    assert.deepEqual(data().unseen, [])
+
+    const detail = await worker.request('task.detail', { id: '42' })
+    assert.equal(detail.comments[0].author, 'Иван')
+
+    assert.deepEqual(await worker.request('projects.list', {}), [{ id: 'p1', name: 'site', hostId: 'local' }])
+    const r = await worker.request('task.start', { id: '42', projectId: 'p1', hostId: 'local' })
+    assert.equal(r.workspaceId, 'ws-1')
+    const create = host.callsOf('workspace.create')[0] as Record<string, string>
+    assert.equal(create.name, 'b24-42-pochinit-vhod')
+    assert.equal(create.agent, 'claude')
+    assert.ok(create.prompt.includes('Форма падает') && create.prompt.includes('- Иван: Смотри логи'))
+    assert.deepEqual(data().workspaces, { '42': 'ws-1' })
+
+    // Closing removes it from the list.
+    bridge.send(3, 'task.closed', { kind: 'closed', fields: ['status'], task: { id: 42, title: 'x', status: 'completed', url: 'u' } })
+    await until('the close', () => data().tasks.length === 0)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('asks for a token when there is none', async () => {
+  const host = mockHost({ settings: { bridgeUrl: 'http://127.0.0.1:9', tokenFile: '/nonexistent/token' } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('no_token', () => (host.data().storage as any).status?.state === 'no_token')
+    const bar = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.ok(bar.tooltip.includes('Нет токена'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+const ev = (kind: string, task: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+  kind, task: { status: 'in_progress', url: 'u', ...task }, ...extra
+})
+
+async function setup(settings: Record<string, unknown> = {}) {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const host = mockHost({ settings: { bridgeUrl: url, notify: 'important', ...settings }, secrets: { token: TOKEN } })
+  const worker = await mountWorker(main, { host })
+  await until('the stream', bridge.connected)
+  const data = () => host.data().storage as Record<string, any>
+  return { bridge, host, worker, data }
+}
+
+test('reconnects when the stream goes silent', async () => {
+  const saved = { ...main.timing }
+  Object.assign(main.timing, { staleMs: 150, checkMs: 30 })
+  const { bridge, worker } = await setup()
+  try {
+    // The fake never pings: the watchdog must drop the stream and reconnect.
+    await until('a reconnect', () => bridge.events() >= 2)
+    await until('the log', () => worker.logs.some((l) => l.includes('мост молчит')))
+  } finally {
+    Object.assign(main.timing, saved)
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('follows only the roles chosen in Settings', async () => {
+  const { bridge, host, worker, data } = await setup({ roles: 'responsible' })
+  try {
+    // An accomplice task: the bridge reports it, the list ignores it.
+    bridge.send(1, 'task.created', ev('created', { id: 77, title: 'чужая', responsible_id: 7, accomplices: [54] }))
+    // A known task handed to someone else leaves the list (with a notification).
+    bridge.send(2, 'task.updated', ev('updated', { id: 42, title: 'Починить вход', responsible_id: 7, accomplices: [54] }, { fields: ['responsible'] }))
+    await until('the hand-over', () => data().tasks.length === 0)
+    assert.deepEqual(host.callsOf('notifications.show').map((n: any) => n.title), ['Изменена задача: #42 Починить вход'])
+    assert.deepEqual(data().unseen, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('deferred tasks leave the list; their comments still notify', async () => {
+  const { bridge, host, worker, data } = await setup()
+  try {
+    bridge.send(1, 'task.closed', ev('closed', { id: 42, title: 'Починить вход', status: 'deferred', responsible_id: 54 }, { fields: ['status'] }))
+    await until('the deferral', () => data().tasks.length === 0)
+    bridge.send(2, 'task.comment', ev('comment', { id: 42, title: 'Починить вход', status: 'deferred', responsible_id: 54 }, { comment: { author: 'Иван', text: 'а когда?' } }))
+    await until('the comment', () => host.callsOf('notifications.show').length === 2)
+    assert.equal(data().tasks.length, 0)
+    assert.deepEqual(host.callsOf('notifications.show').map((n: any) => n.title), [
+      'Задача отложена: #42 Починить вход',
+      'Комментарий: #42 Починить вход'
+    ])
+    assert.deepEqual(data().unseen, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('an event during a re-list is not lost', async () => {
+  const { bridge, worker, data } = await setup()
+  try {
+    let release!: () => void
+    bridge.hold(new Promise<void>((r) => (release = r)))
+    const listed = worker.request('tasks.refresh', {})
+    await until('the re-list request', () => bridge.seen.filter((x) => x.startsWith('GET /tasks')).length >= 2)
+    bridge.send(1, 'task.updated', ev('updated', { id: 42, title: 'Новое название', responsible_id: 54 }, { fields: ['title'] }))
+    await until('the event', () => data().tasks[0]?.title === 'Новое название')
+    bridge.hold(null)
+    release()
+    await listed
+    // /tasks answered with the old title, fetched before the event.
+    assert.equal(data().tasks[0].title, 'Новое название')
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})

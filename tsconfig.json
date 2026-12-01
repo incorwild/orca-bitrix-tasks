@@ -1,0 +1,6 @@
+{
+  "extends": "./.orca/types/tsconfig.json",
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": ["src", "worker"],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx"]
+}
