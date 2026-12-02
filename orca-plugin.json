@@ -76,6 +76,20 @@
         "default": ""
       },
       {
+        "key": "baseBranch",
+        "title": "Ветка-основа для агента",
+        "description": "От неё создаётся рабочая ветка задачи, например origin/test. Пусто — основная ветка проекта.",
+        "type": "string",
+        "default": "origin/test"
+      },
+      {
+        "key": "claudePath",
+        "title": "Путь к claude для английских имён веток",
+        "description": "Пусто — найти самому. Имя ветки по-английски даёт короткий вызов claude; без него берётся транслит.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "moveStage",
         "title": "Менять стадию при запуске агента",
         "type": "boolean",

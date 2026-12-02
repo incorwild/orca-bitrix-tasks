@@ -18,20 +18,48 @@ export function orcaCliPath(setting: string, execPath: string): string {
   return app ? `${app}/Contents/Resources/bin/orca` : 'orca'
 }
 
-export function chatArgs(o: { projectId: string; name: string; agent: string; prompt: string }): string[] {
+export function chatArgs(o: {
+  projectId: string
+  name: string
+  agent: string
+  prompt: string
+  /** Another Orca (a paired server, by name); empty for this computer. */
+  environment?: string
+  /** The ref the branch starts from, e.g. origin/test; empty for the repo's default. */
+  base?: string
+}): string[] {
   return [
     'worktree', 'create',
+    ...(o.environment ? ['--environment', o.environment] : []),
     '--repo', `id:${o.projectId}`,
     '--name', o.name,
+    ...(o.base ? ['--base-branch', o.base] : []),
     '--agent', o.agent,
     '--prompt', o.prompt,
     '--surface', 'chat',
     // As the plugin API does: setup follows the project's settings and approvals.
     '--setup', 'inherit',
     '--no-parent',
-    '--activate',
+    // Another computer's window is not the one in front of the person.
+    ...(o.environment ? [] : ['--activate']),
     '--json'
   ]
+}
+
+/** Runs an Orca CLI command that answers with --json and returns its `result`. */
+export function orcaJson<T>(cli: string, args: string[]): Promise<T> {
+  return new Promise((resolve, reject) => {
+    execFile(cli, [...args, '--json'], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+      if (error?.code === 'ENOENT') return reject(new NoCliError(`не найдена программа ${cli}`))
+      try {
+        const answer = JSON.parse(stdout) as { ok?: boolean; result?: T; error?: { message?: string } }
+        if (!answer.ok) return reject(new Error(answer.error?.message || 'Orca отказала'))
+        resolve(answer.result as T)
+      } catch {
+        reject(new Error(`Orca CLI: ${error?.message ?? 'ответ не разобран'}`))
+      }
+    })
+  })
 }
 
 /** What `orca worktree create --json` printed. Throws with Orca's message on a refusal. */

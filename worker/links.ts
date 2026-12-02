@@ -2,6 +2,9 @@
 // b24-<id>-…, and the ones it remembers creating (their name may change).
 import type { Link, Links } from '../src/protocol.ts'
 
+/** Worktrees made on another computer, which this Orca may not list. */
+export type Remote = Record<string, { name: string; project?: string; where?: string }>
+
 export type Workspace = {
   id: string
   kind: 'worktree' | 'folder'
@@ -15,7 +18,7 @@ const taskName = /(?:^|\/)b24-(\d+)(?=-|$)/
 
 /** `remembered` maps a task id to what creating its worktree returned: the
  *  plugin API's workspace id, or the CLI's "<repo>::<path>". */
-export function computeLinks(workspaces: Workspace[], remembered: Record<string, string>): Links {
+export function computeLinks(workspaces: Workspace[], remembered: Record<string, string>, remote: Remote = {}): Links {
   const links: Links = {}
   for (const w of workspaces) {
     if (w.kind !== 'worktree') continue
@@ -29,6 +32,10 @@ export function computeLinks(workspaces: Workspace[], remembered: Record<string,
     }
     const link: Link = { workspaceId: w.id, name: w.name, ...(w.project ? { project: w.project } : {}) }
     for (const id of ids) (links[id] ??= []).push(link)
+  }
+  // A worktree on another computer that this Orca does not list is still known.
+  for (const [id, r] of Object.entries(remote)) {
+    if (!links[id]?.length) links[id] = [{ workspaceId: '', name: r.name, ...(r.project ? { project: r.project } : {}), ...(r.where ? { where: r.where } : {}) }]
   }
   return links
 }

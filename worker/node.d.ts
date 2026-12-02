@@ -6,12 +6,13 @@ declare module 'node:fs/promises' {
 }
 declare module 'node:os' {
   export function homedir(): string
+  export function tmpdir(): string
 }
 declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal },
+    options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal; cwd?: string },
     callback: (error: (Error & { code?: string | number; killed?: boolean }) | null, stdout: string, stderr: string) => void
   ): unknown
 }

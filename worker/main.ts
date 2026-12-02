@@ -19,11 +19,12 @@ import {
   shouldNotify,
   SseParser,
   stageNames,
-  workspaceName,
+  repoRules,
   type Notify
 } from './lib.ts'
-import { chatArgs, createChatWorktree, NoCliError, orcaCliPath } from './chat.ts'
-import { computeLinks } from './links.ts'
+import { chatArgs, createChatWorktree, NoCliError, orcaCliPath, orcaJson } from './chat.ts'
+import { englishName } from './naming.ts'
+import { computeLinks, type Remote } from './links.ts'
 
 type Config = { url: string; token: string | null; roles: string; notify: Notify; agent: string }
 
@@ -68,7 +69,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     try {
       const r = await orca.host.call('workspace.list', {})
       const remembered = ((await orca.storage.get('workspaces')) as Record<string, string> | null) ?? {}
-      const links = computeLinks(r.workspaces, remembered)
+      const remote = ((await orca.storage.get('remoteLinks')) as Remote | null) ?? {}
+      const links = computeLinks(r.workspaces, remembered, remote)
       await orca.storage.set('links', links)
       return links
     } catch (e) {
@@ -375,7 +377,26 @@ export default async function activate(orca: OrcaWorkerApi) {
     })
   )
 
-  orca.panels.handle('projects.list', async () => {
+  const cliPath = async () => orcaCliPath(String((await orca.settings.get()).orcaCli ?? ''), process.execPath)
+
+  /** Paired Orca servers an agent can run on, by name. */
+  orca.panels.handle('agents.where', async () => {
+    try {
+      const r = await orcaJson<{ environments: { name: string }[] }>(await cliPath(), ['environment', 'list'])
+      return r.environments.map((e) => e.name)
+    } catch (e) {
+      orca.log(`environments: ${e}`)
+      return []
+    }
+  })
+
+  orca.panels.handle('projects.list', async ({ environment }) => {
+    if (environment) {
+      const r = await orcaJson<{ repos: { id: string; displayName: string; kind?: string }[] }>(await cliPath(), [
+        'repo', 'list', '--environment', environment
+      ])
+      return r.repos.filter((p) => p.kind !== 'folder').map((p) => ({ id: p.id, name: p.displayName, hostId: null }))
+    }
     const r = await orca.host.call('project.list', {})
     const projects: Project[] = r.projects
       .filter((p) => p.kind === 'git' && !p.hidden)
@@ -399,41 +420,67 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   })
 
-  async function startTask({ id, projectId, hostId }: { id: string; projectId: string; hostId?: string | null }) {
+  async function startTask({
+    id,
+    projectId,
+    projectName,
+    hostId,
+    environment
+  }: {
+    id: string
+    projectId: string
+    projectName?: string
+    hostId?: string | null
+    environment?: string
+  }) {
     const cfg = await config()
+    const settings = await orca.settings.get()
+    const base = String(settings.baseBranch ?? '').trim()
     const task = await api<Task>(`/task/${encodeURIComponent(id)}`, {}, cfg)
     let comments: ReturnType<typeof parseMessages> = []
     if (task.chat_id) {
       const raw = await api<unknown>(`/chat/chat${task.chat_id}/messages?limit=30`, {}, cfg).catch(() => null)
       comments = raw ? parseMessages(raw) : []
     }
+    const rules = base ? repoRules(base) : undefined
     // A long task does not fit in the prompt: leave the full text in a file
     // the agent can read (only when the workspace is on this machine).
-    let { prompt, truncated } = agentPrompt(task, comments)
-    if (truncated && (!hostId || hostId === 'local')) {
+    let { prompt, truncated } = agentPrompt(task, comments, undefined, rules)
+    if (truncated && !environment && (!hostId || hostId === 'local')) {
       const dir = `${homedir()}/.cache/orca-bitrix-tasks`
       const file = `${dir}/task-${Number(task.id)}.md`
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
         await writeFile(file, fullTaskText(task, comments), { mode: 0o600 })
-        prompt = agentPrompt(task, comments, file).prompt
+        prompt = agentPrompt(task, comments, file, rules).prompt
       } catch (e) {
         orca.log(`task ${task.id}: full text not saved: ${e}`)
       }
     }
-    const settings = await orca.settings.get()
-    const name = workspaceName(String(task.id), task.title)
-    let started: { workspaceId: string; surface: 'chat' | 'terminal'; note?: string } | null = null
+    const name = await englishName(task.title, String(settings.claudePath ?? ''))
+    let started: { workspaceId: string; surface: 'chat' | 'terminal'; note?: string; name: string } | null = null
     let note: string | undefined
-    // Chats open only for projects on this machine.
-    if (settings.view !== 'terminal' && (!hostId || hostId === 'local')) {
-      const cli = orcaCliPath(String(settings.orcaCli ?? ''), process.execPath)
+    // Chats open for projects on this machine, and on a paired Orca server.
+    if (environment || (settings.view !== 'terminal' && (!hostId || hostId === 'local'))) {
+      const cli = await cliPath()
       try {
-        const r = await createChatWorktree(cli, chatArgs({ projectId, name, agent: cfg.agent, prompt }))
-        started = { workspaceId: r.worktreeId, surface: r.surface, note: r.note }
+        // A name taken by an earlier branch gets a number.
+        for (let n = 1; ; n++) {
+          const tryName = n === 1 ? name : `${name}-${n}`
+          try {
+            const r = await createChatWorktree(
+              cli,
+              chatArgs({ projectId, name: tryName, agent: cfg.agent, prompt, environment, base })
+            )
+            started = { workspaceId: r.worktreeId, surface: r.surface, note: r.note, name: tryName }
+            break
+          } catch (e) {
+            if (n >= 4 || !/already exists|already in use|exists/i.test((e as Error).message)) throw e
+          }
+        }
       } catch (e) {
         // Only when nothing ran may the terminal be tried instead.
-        if (!(e instanceof NoCliError)) throw e
+        if (!(e instanceof NoCliError) || environment) throw e
         orca.log(`chat: ${e.message}`)
         note = `чат недоступен (${e.message}), открыт терминал`
       }
@@ -443,15 +490,21 @@ export default async function activate(orca: OrcaWorkerApi) {
         projectId,
         ...(hostId ? { hostId } : {}),
         name,
+        ...(base ? { baseBranch: base } : {}),
         agent: cfg.agent,
         prompt,
         open: true
       })
-      started = { workspaceId: r.workspaceId, surface: 'terminal', note }
+      started = { workspaceId: r.workspaceId, surface: 'terminal', note, name }
     }
     const links = ((await orca.storage.get('workspaces')) as Record<string, string> | null) ?? {}
     links[String(task.id)] = started.workspaceId
     await orca.storage.set('workspaces', links)
+    if (environment) {
+      const remote = ((await orca.storage.get('remoteLinks')) as Remote | null) ?? {}
+      remote[String(task.id)] = { name: started.name, where: environment, ...(projectName ? { project: projectName } : {}) }
+      await orca.storage.set('remoteLinks', remote)
+    }
     await syncLinks()
     // Not awaited: the panel stops waiting after two minutes, and the worktree
     // exists already. The outcome follows as `task.stage`.

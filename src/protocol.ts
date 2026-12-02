@@ -45,7 +45,8 @@ export type Comment = { id: number; author: string; text: string; date: string; 
 export type TaskDetail = { task: Task; comments: Comment[]; proposal?: Proposal }
 
 /** An Orca worktree where a task is being worked on. */
-export type Link = { workspaceId: string; name: string; project?: string }
+/** workspaceId is empty for a worktree this Orca does not list (it runs on `where`). */
+export type Link = { workspaceId: string; name: string; project?: string; where?: string }
 /** Kept in storage under `links`, by task id. */
 export type Links = Record<string, Link[]>
 
@@ -73,10 +74,12 @@ declare module 'orca' {
     'task.detail': { input: { id: string }; output: TaskDetail }
     'task.seen': { input: { id: string }; output: null }
     'task.start': {
-      input: { id: string; projectId: string; hostId?: string | null }
+      input: { id: string; projectId: string; projectName?: string; hostId?: string | null; environment?: string }
       output: { workspaceId: string; surface?: 'chat' | 'terminal'; note?: string }
     }
-    'projects.list': { input: Record<string, never>; output: Project[] }
+    'projects.list': { input: { environment?: string }; output: Project[] }
+    /** Names of the paired Orca servers agents can run on. */
+    'agents.where': { input: Record<string, never>; output: string[] }
     'links.sync': { input: Record<string, never>; output: null }
     'workspace.show': { input: { workspaceId: string }; output: null }
     'task.reply': { input: { id: string; text: string }; output: null }

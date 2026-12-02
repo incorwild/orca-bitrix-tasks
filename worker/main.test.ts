@@ -112,7 +112,7 @@ test('lists tasks, follows events and starts an agent', async () => {
   const bridge = fakeBridge()
   const url = await bridge.listen()
   const host = mockHost({
-    settings: { bridgeUrl: url, notify: 'important', agent: 'claude', view: 'terminal' },
+    settings: { bridgeUrl: url, notify: 'important', agent: 'claude', view: 'terminal', claudePath: '/nonexistent/claude' },
     secrets: { token: TOKEN },
     results: {
       'project.list': { projects: [{ id: 'p1', name: 'site', kind: 'git', hostId: 'local', path: '/x' }], truncated: false },
@@ -156,7 +156,7 @@ test('lists tasks, follows events and starts an agent', async () => {
     const r = await worker.request('task.start', { id: '42', projectId: 'p1', hostId: 'local' })
     assert.equal(r.workspaceId, 'ws-1')
     const create = host.callsOf('workspace.create')[0] as Record<string, string>
-    assert.equal(create.name, 'b24-42-pochinit-vhod')
+    assert.equal(create.name, 'pochinit-vhod', 'no model to ask: the transliterated title')
     assert.equal(create.agent, 'claude')
     assert.ok(create.prompt.includes('Форма падает') && create.prompt.includes('- Иван: Смотри логи'))
     assert.deepEqual(data().workspaces, { '42': 'ws-1' })
@@ -274,7 +274,7 @@ test('a long task starts the agent with a short prompt and the full text in a fi
   const url = await bridge.listen()
   bridge.describe('Очень длинное описание. '.repeat(1000))
   const host = mockHost({
-    settings: { bridgeUrl: url, view: 'terminal' },
+    settings: { bridgeUrl: url, view: 'terminal', claudePath: '/nonexistent/claude' },
     secrets: { token: TOKEN },
     results: { 'workspace.create': { workspaceId: 'ws-2' } }
   })
@@ -305,13 +305,22 @@ async function fakeCli(answer: unknown, exit = 0) {
   return { cli, args: async () => (await readFile(`${dir}/args`, 'utf8')).split('\0').slice(0, -1) }
 }
 
-async function startWith(settings: Record<string, string>, hostId = 'local') {
+/** A stand-in for `claude -p`: answers with a branch name. */
+async function fakeClaude(answer: string) {
+  const dir = await mkdtemp(`${tmpdir()}/b24-claude-`)
+  const bin = `${dir}/claude`
+  await writeFile(bin, `#!/bin/sh\necho '${answer}'\n`)
+  await chmod(bin, 0o755)
+  return bin
+}
+
+async function startWith(settings: Record<string, unknown>, hostId = 'local') {
   const bridge = fakeBridge()
   const url = await bridge.listen()
   const host = mockHost({
-    settings: { bridgeUrl: url, ...settings },
+    settings: { bridgeUrl: url, claudePath: await fakeClaude('fix-login-entry'), ...settings } as never,
     secrets: { token: TOKEN },
-    results: { 'workspace.create': { workspaceId: 'ws-term' } }
+    results: { 'workspace.create': { workspaceId: 'ws-term' }, 'workspace.list': { workspaces: [], truncated: false } }
   })
   const worker = await mountWorker(main, { host })
   await until('the stream', bridge.connected)
@@ -319,7 +328,13 @@ async function startWith(settings: Record<string, string>, hostId = 'local') {
     await worker.deactivate()
     bridge.close()
   }
-  return { bridge, host, worker, done, start: () => worker.request('task.start', { id: '42', projectId: 'p1', hostId }) }
+  return {
+    bridge,
+    host,
+    worker,
+    done,
+    start: (extra: Record<string, unknown> = {}) => worker.request('task.start', { id: '42', projectId: 'p1', hostId, ...extra } as never)
+  }
 }
 
 test('starts the agent as a chat through the orca CLI', async () => {
@@ -334,7 +349,7 @@ test('starts the agent as a chat through the orca CLI', async () => {
     assert.deepEqual(t.worker.posts.find((p) => p.event === 'task.stage')?.payload, { id: '42', stage: 'В РАБОТЕ' })
     assert.ok(t.bridge.seen.some((x) => x.startsWith('STAGE {"names":')))
     const a = await args()
-    assert.deepEqual(a.slice(0, 6), ['worktree', 'create', '--repo', 'id:p1', '--name', 'b24-42-pochinit-vhod'])
+    assert.deepEqual(a.slice(0, 6), ['worktree', 'create', '--repo', 'id:p1', '--name', 'fix-login-entry'])
     assert.equal(a[a.indexOf('--surface') + 1], 'chat')
     assert.ok(a[a.indexOf('--prompt') + 1].includes('Форма падает\n'), 'the prompt arrives as one argument')
     assert.equal(t.host.callsOf('workspace.create').length, 0)
@@ -528,5 +543,67 @@ test('the bridge address comes from the setting, then ~/.config/b24bridge/url', 
     process.env.HOME = home
     await worker?.deactivate()
     bridge.close()
+  }
+})
+
+test('an agent on another computer: its server, the base branch, a numbered name on a clash, a remembered link', async () => {
+  const dir = await mkdtemp(`${tmpdir()}/b24-multi-`)
+  const cli = `${dir}/orca`
+  await writeFile(`${dir}/answer.json`, JSON.stringify({ ok: true, result: { launch: { worktreeId: 'r::/m/fix-login-entry-2', outcome: { kind: 'structured' } } } }))
+  await writeFile(`${dir}/clash.json`, JSON.stringify({ ok: false, error: { message: 'A worktree named "fix-login-entry" already exists' } }))
+  await writeFile(
+    cli,
+    `#!/bin/sh\nn=$(cat "${dir}/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${dir}/n"\nprintf '%s\\0' "$@" > "${dir}/args-$n"\nif [ $n -eq 1 ]; then cat "${dir}/clash.json"; exit 1; fi\ncat "${dir}/answer.json"\n`
+  )
+  await chmod(cli, 0o755)
+  const t = await startWith({ orcaCli: cli, baseBranch: 'origin/test' })
+  try {
+    const r = await t.start({ environment: 'Mini', projectName: 'dnevnik' })
+    assert.deepEqual(r, { workspaceId: 'r::/m/fix-login-entry-2', surface: 'chat' })
+    const args = async (n: number) => (await readFile(`${dir}/args-${n}`, 'utf8')).split('\0').slice(0, -1)
+    const first = await args(1)
+    const second = await args(2)
+    assert.equal(first[first.indexOf('--name') + 1], 'fix-login-entry')
+    assert.equal(second[second.indexOf('--name') + 1], 'fix-login-entry-2')
+    assert.equal(second[second.indexOf('--environment') + 1], 'Mini')
+    assert.equal(second[second.indexOf('--base-branch') + 1], 'origin/test')
+    assert.ok(!second.includes('--activate'))
+    assert.ok(second[second.indexOf('--prompt') + 1].includes('рабочая ветка уже создана от origin/test'))
+    assert.equal(t.host.callsOf('workspace.create').length, 0, 'never the local terminal for another computer')
+    const storage = t.host.data().storage as Record<string, any>
+    assert.deepEqual(storage.remoteLinks['42'], { name: 'fix-login-entry-2', where: 'Mini', project: 'dnevnik' })
+    assert.deepEqual(storage.links['42'], [{ workspaceId: '', name: 'fix-login-entry-2', project: 'dnevnik', where: 'Mini' }])
+  } finally {
+    await t.done()
+  }
+})
+
+test('without the Orca CLI an agent on another computer is an error, not a local terminal', async () => {
+  const t = await startWith({ orcaCli: '/nonexistent/orca' })
+  try {
+    await t.start({ environment: 'Mini' }).then(
+      () => assert.ok(false, 'must fail'),
+      (e: Error) => assert.match(e.message, /не найдена программа/)
+    )
+    assert.equal(t.host.callsOf('workspace.create').length, 0)
+  } finally {
+    await t.done()
+  }
+})
+
+test('the servers and their projects come from the Orca CLI', async () => {
+  const dir = await mkdtemp(`${tmpdir()}/b24-lists-`)
+  const cli = `${dir}/orca`
+  await writeFile(
+    cli,
+    `#!/bin/sh\ncase "$1 $2" in\n"environment list") echo '{"ok":true,"result":{"environments":[{"name":"Mini"},{"name":"main"}]}}';;\n"repo list") echo "{\\"ok\\":true,\\"result\\":{\\"repos\\":[{\\"id\\":\\"r1\\",\\"displayName\\":\\"dnevnik\\"}]},\\"env\\":\\"$4\\"}";;\nesac\n`
+  )
+  await chmod(cli, 0o755)
+  const t = await startWith({ orcaCli: cli })
+  try {
+    assert.deepEqual(await t.worker.request('agents.where', {}), ['Mini', 'main'])
+    assert.deepEqual(await t.worker.request('projects.list', { environment: 'Mini' }), [{ id: 'r1', name: 'dnevnik', hostId: null }])
+  } finally {
+    await t.done()
   }
 })

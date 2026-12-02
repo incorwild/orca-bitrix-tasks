@@ -42,8 +42,8 @@ const translit: Record<string, string> = {
   ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya'
 }
 
-/** A branch-safe name for a task: b24-123-fix-the-login-form. */
-export function workspaceName(id: string, title: string): string {
+/** A branch-safe slug of the title, transliterated: komplekty-po-korpusam. */
+export function slugFromTitle(title: string): string {
   const slug = [...title.toLowerCase()]
     .map((c) => translit[c] ?? c)
     .join('')
@@ -51,7 +51,19 @@ export function workspaceName(id: string, title: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 40)
     .replace(/-+$/, '')
-  return slug ? `b24-${id}-${slug}` : `b24-${id}`
+  return slug || 'task'
+}
+
+/** What the agent must keep to in a repository whose work goes through a
+ *  base branch (here: `origin/test`). */
+export function repoRules(base: string): string {
+  const short = base.replace(/^origin\//, '')
+  return (
+    `Правила репозитория: рабочая ветка уже создана от ${base}, работай только в ней. Не трогай ${short} и master, ` +
+    'не делай merge и force-push. Автотестов в проекте нет: проверяй изменённое через ruby -c и rubocop по изменённым файлам ' +
+    'и перечитай свой diff. Закончив, закоммить (понятное сообщение), запушь ветку (git push -u origin HEAD) и коротко ' +
+    'напиши итог: что сделано, какие файлы, на что смотреть при проверке.'
+  )
 }
 
 export function formatDate(iso: string | undefined): string {
@@ -131,7 +143,12 @@ export function stageNames(setting: string): string[] {
  *  PROMPT_MAX characters. The newest comments take up to 40% of the room left
  *  by the fixed lines, the description the rest. \`file\` holds the full text and
  *  is named in the prompt when something had to be cut. */
-export function agentPrompt(t: Task, comments: Comment[], file?: string): { prompt: string; truncated: boolean } {
+export function agentPrompt(
+  t: Task,
+  comments: Comment[],
+  file?: string,
+  rules?: string
+): { prompt: string; truncated: boolean } {
   const header = clip(taskHeader(t).join('\n'), 1200)
   const description = (t.description || '(нет описания)').trim()
   const human = comments.filter((c) => !c.system)
@@ -141,6 +158,7 @@ export function agentPrompt(t: Task, comments: Comment[], file?: string): { prom
     `Если подключён MCP-сервер bitrix24: task_get с task_id ${t.id} даёт задачу целиком, ` +
       (t.chat_id ? `chat_history с dialog_id "chat${t.chat_id}" — обсуждение. ` : '') +
       'Писать в Битрикс24 без моего подтверждения не нужно.',
+    ...(rules ? [rules] : []),
     ...estimateLines(t),
     ...(t.chat_id
       ? [
@@ -151,7 +169,7 @@ export function agentPrompt(t: Task, comments: Comment[], file?: string): { prom
   ].join('\n')
   const cutNote = file
     ? `Описание и комментарии здесь сокращены. Сначала прочитай полный текст: ${file}`
-    : 'Описание и комментарии здесь сокращены.'
+    : 'Описание и комментарии здесь сокращены: полный текст даёт task_get.'
 
   const commentsTitle = 'Последние комментарии в чате задачи:'
   // Section titles, blank lines and the note about cutting.

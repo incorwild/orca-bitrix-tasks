@@ -55,6 +55,10 @@ const selected = atom<string | null>('selected', null)
 const detail = atom<TaskDetail | null>(null)
 const detailError = atom<string | null>(null)
 const projects = atom<Project[] | null>(null)
+/** Paired Orca servers an agent can run on; null until asked. */
+const servers = atom<string[] | null>(null)
+/** Where the agent runs: a server's name, empty for this computer. */
+const where = atom<string>('where', '', { persist: 'plugin' })
 const projectId = atom<string>('projectId', '', { persist: 'plugin' })
 const busy = atom(false)
 /** A worktree is being created; apart from `busy`, so a list refresh does not block the button. */
@@ -236,15 +240,38 @@ async function open(id: string) {
   } catch (e) {
     set(detailError, message(e))
   }
-  if (read(projects) === null) {
+  if (read(servers) === null) {
     try {
-      const ps = await plugin.request('projects.list', {})
-      set(projects, ps)
-      if (!ps.some((p) => p.id === read(projectId)) && ps[0]) set(projectId, ps[0].id)
+      const names = await plugin.request('agents.where', {})
+      set(servers, names)
+      // A remembered server that is gone: back to this computer.
+      if (read(where) && !names.includes(read(where))) set(where, '')
     } catch {
-      set(projects, [])
+      set(servers, [])
     }
   }
+  if (read(projects) === null) await loadProjects()
+}
+
+async function loadProjects() {
+  set(projects, null)
+  const env = read(where)
+  try {
+    const ps = await plugin.request('projects.list', env ? { environment: env } : {})
+    if (read(where) !== env) return // another choice came meanwhile
+    set(projects, ps)
+    if (!ps.some((p) => p.id === read(projectId)) && ps[0]) set(projectId, ps[0].id)
+  } catch (e) {
+    if (read(where) !== env) return
+    set(projects, [])
+    fail(`Проекты не загрузились: ${message(e)}`)
+  }
+}
+
+async function chooseWhere(v: string) {
+  set(where, v)
+  set(projectId, '')
+  await loadProjects()
 }
 
 async function start() {
@@ -255,9 +282,15 @@ async function start() {
   set(notice, null)
   set(stageResult, null)
   try {
-    const r = await plugin.request('task.start', { id: String(d.task.id), projectId: p.id, hostId: p.hostId }, { timeoutMs: 120_000 })
+    const env = read(where)
+    const r = await plugin.request(
+      'task.start',
+      { id: String(d.task.id), projectId: p.id, projectName: p.name, hostId: p.hostId, ...(env ? { environment: env } : {}) },
+      { timeoutMs: 120_000 }
+    )
     const how = r.surface === 'chat' ? ' в чате' : ''
-    const text = `Создан worktree в «${p.name}», агент${how} получил задачу${r.note ? `. Внимание: ${r.note}` : ''}`
+    const on = env ? ` на «${env}»` : ''
+    const text = `Создан worktree в «${p.name}»${on}, агент${how} получил задачу${r.note ? `. Внимание: ${r.note}` : ''}`
     set(notice, { tone: 'success', text, at: Date.now() })
   } catch (e) {
     // After a timeout the worktree may exist: the links show it.
@@ -443,11 +476,13 @@ function Work({ taskId }: { taskId: number }) {
       <Heading level={3}>В работе</Heading>
       {mine.map((l) => (
         <Stack gap="xs" align="stretch" key={l.workspaceId}>
-          <Button icon="branch" onPress={() => void showWorkspace(l.workspaceId)}>
-            Открыть worktree
-          </Button>
+          {l.workspaceId ? (
+            <Button icon="branch" onPress={() => void showWorkspace(l.workspaceId)}>
+              Открыть worktree
+            </Button>
+          ) : null}
           <Text muted size="xs">
-            {l.project ? `${l.project} · ${l.name}` : l.name}
+            {`${l.where ? `${l.where}: ` : ''}${l.project ? `${l.project} · ` : ''}${l.name}`}
           </Text>
         </Stack>
       ))}
@@ -549,6 +584,16 @@ function StartWork() {
         </Text>
       ) : (
         <Stack gap="xs" align="stretch">
+          {read(servers) && read(servers)!.length > 0 ? (
+            <Select
+              label="Где запустить"
+              labelHidden
+              value={read(where) || 'local'}
+              // An option cannot have an empty value: "local" is this computer.
+              options={[{ value: 'local', label: 'Этот компьютер' }, ...read(servers)!.filter((n) => n !== 'local').map((n) => ({ value: n, label: n }))]}
+              onChange={(v) => void chooseWhere(v === 'local' ? '' : v)}
+            />
+          ) : null}
           <Select
             label="Проект"
             labelHidden
@@ -562,7 +607,7 @@ function StartWork() {
           </Button>
           {chosen ? (
             <Text muted size="xs">
-              {`Создаст worktree в «${chosen.name}» и отдаст агенту задачу.`}
+              {`Создаст worktree в «${chosen.name}»${read(where) ? ` на «${read(where)}»` : ''} и отдаст агенту задачу.`}
             </Text>
           ) : null}
         </Stack>

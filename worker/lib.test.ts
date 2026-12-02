@@ -1,9 +1,10 @@
 import { assert, test } from 'orca/testing'
-import { orcaCliPath } from './chat.ts'
+import { chatArgs, orcaCliPath } from './chat.ts'
+import { cleanBranchName } from './naming.ts'
 import { estimateNotification, linkedNotification, notifyMode, stageNames } from './lib.ts'
 import { computeLinks } from './links.ts'
 import type { Task } from '../src/protocol.ts'
-import { agentPrompt, applyChange, clip, fitList, fullTaskText, PROMPT_MAX, hasRole, notification, parseMessages, shouldNotify, SseParser, workspaceName } from './lib.ts'
+import { agentPrompt, applyChange, clip, fitList, fullTaskText, PROMPT_MAX, hasRole, notification, parseMessages, shouldNotify, SseParser, slugFromTitle, repoRules } from './lib.ts'
 
 const task = (over: Record<string, unknown> = {}): Task => ({
   id: 42,
@@ -24,9 +25,9 @@ test('SSE parser handles split chunks, comments, multi-line data and CRLF', () =
 })
 
 test('workspace names are branch-safe and transliterated', () => {
-  assert.equal(workspaceName('42', 'Починить вход: «Ошибка 500»!'), 'b24-42-pochinit-vhod-oshibka-500')
-  assert.equal(workspaceName('7', '!!!'), 'b24-7')
-  assert.ok(workspaceName('1', 'а'.repeat(100)).length <= 'b24-1-'.length + 40)
+  assert.equal(slugFromTitle('Починить вход: «Ошибка 500»!'), 'pochinit-vhod-oshibka-500')
+  assert.equal(slugFromTitle('!!!'), 'task')
+  assert.ok(slugFromTitle('а'.repeat(100)).length <= 40)
 })
 
 test('agent prompt carries the task, people and human comments', () => {
@@ -194,4 +195,33 @@ test('the estimate notification names the hours and where to set the date', () =
   const n = estimateNotification({ task_id: 42, title: 'д'.repeat(300), hours: 12, deadline: '2026-12-03T19:00:00+03:00' })
   assert.ok(n.title.startsWith('Оценка: #42') && n.title.length <= 120)
   assert.match(n.body, /^12 ч, срок .*Поставьте его в карточке задачи\.$/)
+})
+
+test('what the model answers becomes a branch name, or nothing', () => {
+  assert.equal(cleanBranchName('kits-by-buildings\n'), 'kits-by-buildings')
+  assert.equal(cleanBranchName('`Journal External Service`.'), 'journal-external-service')
+  assert.equal(cleanBranchName('"Add-Modules-Block-Link"'), 'add-modules-block-link')
+  assert.equal(cleanBranchName('Here is a name:\nkits-by-buildings'), 'kits-by-buildings', 'chatter before the answer is skipped')
+  assert.equal(cleanBranchName('single'), null)
+  assert.equal(cleanBranchName('комплекты-по-корпусам'), null)
+  assert.equal(cleanBranchName(''), null)
+  assert.equal(cleanBranchName('a-b-c-d-e-f-g'), null, 'too many words')
+  assert.equal(cleanBranchName('configure-synchronization-between-schools'), 'configure-synchronization-between', 'cut at a word')
+})
+
+test('launch arguments for another computer and a base branch', () => {
+  const here = chatArgs({ projectId: 'p', name: 'n', agent: 'claude', prompt: 'x' })
+  assert.ok(here.includes('--activate') && !here.includes('--environment') && !here.includes('--base-branch'))
+  const there = chatArgs({ projectId: 'p', name: 'n', agent: 'claude', prompt: 'x', environment: 'Mini', base: 'origin/test' })
+  assert.deepEqual(there.slice(0, 8), ['worktree', 'create', '--environment', 'Mini', '--repo', 'id:p', '--name', 'n'])
+  assert.equal(there[there.indexOf('--base-branch') + 1], 'origin/test')
+  assert.ok(!there.includes('--activate'), "another computer's window is not in front of the person")
+})
+
+test('the repository rules name the base branch', () => {
+  const r = repoRules('origin/test')
+  assert.match(r, /создана от origin\/test/)
+  assert.match(r, /Не трогай test и master/)
+  assert.match(agentPrompt(task(), [], undefined, r).prompt, /Правила репозитория/)
+  assert.ok(!agentPrompt(task(), []).prompt.includes('Правила репозитория'))
 })
