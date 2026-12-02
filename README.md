@@ -32,7 +32,7 @@ HTTP.
 
 ## Установка
 
-1. Запустите b24bridge с этой версией ([ветка `feat/tasks-api`](https://github.com/incorwild/b24bridge/tree/feat/tasks-api), нужны `/tasks` и `/events`). Токен
+1. Запустите b24bridge с этой версией ([ветка `main`](https://github.com/incorwild/b24bridge), нужны `/tasks` и `/events`). Токен
    положите в общий файл: мост, плагин и `b24bridge mcp` читают его оттуда.
 
    ```bash
@@ -80,7 +80,7 @@ orca plugin install incorwild/orca-bitrix-tasks
 
 Мост может работать на всегда включённом Mac mini, а плагин — на ноутбуке, если оба в одной сети
 Tailscale. Установка моста на Mac mini как службы launchd описана в
-[README b24bridge](https://github.com/incorwild/b24bridge/tree/feat/tasks-api#мост-на-постоянно-включённом-компьютере-tailscale).
+[README b24bridge](https://github.com/incorwild/b24bridge#мост-на-постоянно-включённом-компьютере-tailscale).
 
 1. На ноутбуке остановите свой мост и перешлите на Mac mini токен и Cookie (Taildrop):
 
