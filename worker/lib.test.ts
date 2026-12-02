@@ -1,5 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { orcaCliPath } from './chat.ts'
+import { estimateNotification, linkedNotification, notifyMode, stageNames } from './lib.ts'
+import { computeLinks } from './links.ts'
 import type { Task } from '../src/protocol.ts'
 import { agentPrompt, applyChange, clip, fitList, fullTaskText, PROMPT_MAX, hasRole, notification, parseMessages, shouldNotify, SseParser, workspaceName } from './lib.ts'
 
@@ -84,6 +86,8 @@ test('deferred and activity-only changes', () => {
   assert.deepEqual(applyChange(list, 'comment', task({ id: 3, status: 'deferred' })).map((t) => t.id), [1, 2])
   assert.equal(notification('closed', task({ status: 'deferred' })).title, 'Задача отложена: #42 Починить вход')
   assert.equal(shouldNotify('important', 'updated', ['activity']), true)
+  assert.equal(notification('updated', task({ stage: 'БЭКУ' }), ['stage']).body, 'стадия → «БЭКУ»')
+  assert.equal(shouldNotify('important', 'updated', ['stage']), true)
   assert.match(notification('updated', task(), ['activity']).body, /новая активность/)
 })
 
@@ -117,7 +121,7 @@ test('a long task fits the prompt limit and keeps the newest comments', () => {
   assert.ok(prompt.includes('/tmp/task-42.md'))
   assert.ok(prompt.includes('- Иван: 29 '), 'the newest comment')
   assert.ok(prompt.includes('Описание. Описание.'))
-  assert.ok(prompt.endsWith('без моего подтверждения не нужно.'), 'the instructions survive')
+  assert.ok(prompt.includes('без моего подтверждения не нужно.') && prompt.includes('task_estimate') && prompt.endsWith('после моего подтверждения.'), 'the instructions survive')
   const full = fullTaskText(t, comments)
   assert.ok(full.includes('к'.repeat(900)) && full.includes('Описание. '.repeat(1999)))
   // A short description leaves its room to the comments.
@@ -141,4 +145,53 @@ test('finds the CLI next to the app that runs the worker', () => {
   )
   assert.equal(orcaCliPath('', '/usr/lib/orca/orca'), 'orca')
   assert.equal(orcaCliPath(' /opt/orca ', '/x.app/Contents/MacOS/x'), '/opt/orca')
+})
+
+test('links worktrees to tasks by name and by what was remembered', () => {
+  const w = (id: string, branch: string, path: string, extra = {}) => ({ id, kind: 'worktree' as const, name: path.split('/').pop()!, path, branch, project: 'site', ...extra })
+  const links = computeLinks(
+    [
+      w('a', 'refs/heads/b24-42-login', '/w/site/b24-42-login'),
+      w('b', 'refs/heads/renamed', '/w/site/other'),
+      w('c', 'refs/heads/b24-421-x', '/w/site/b24-421-x'),
+      w('d', 'refs/heads/main', '/code/site'),
+      w('f', 'b24-42', '/w/f', { kind: 'folder' })
+    ],
+    { '42': 'repo::/w/site/other', '7': 'gone' }
+  )
+  assert.deepEqual(Object.keys(links).sort(), ['42', '421'])
+  assert.deepEqual(links['42'].map((l) => l.workspaceId), ['a', 'b'])
+})
+
+test('notifications of a task in work', () => {
+  assert.equal(notifyMode('important', true), 'all')
+  assert.equal(notifyMode('important', false), 'important')
+  assert.equal(notifyMode('off', true), 'off')
+  const n = { title: 't', body: 'Иван: когда?' }
+  assert.equal(linkedNotification(n, 'comment', 'in_progress', 'b24-42').body, '[b24-42] Иван: когда?')
+  assert.equal(linkedNotification({ title: 't', body: 'завершена' }, 'closed', 'completed', 'b24-42').body, 'завершена. Worktree «b24-42» можно убрать')
+  assert.ok(!linkedNotification(n, 'closed', 'deferred', 'b24-42').body.includes('убрать'))
+})
+
+test('the prompt tells the agent how to keep in touch', () => {
+  const { prompt } = agentPrompt(task(), [])
+  assert.match(prompt, /propose_reply \(dialog_id "chat420"\)/)
+})
+
+test('estimate instructions depend on the deadline', () => {
+  const without = agentPrompt(task(), []).prompt
+  assert.match(without, /только на бэкенд в человеко-часах/)
+  assert.match(without, /task_estimate \(task_id 42, hours, breakdown\)/)
+  assert.match(without, /Срок ставлю я сам кнопкой/)
+  assert.ok(!without.includes('task_set_deadline'))
+  const withOne = agentPrompt(task({ deadline: '2026-12-03T17:00:00+07:00' }), []).prompt
+  assert.match(withOne, /Крайний срок уже стоит .*не меняй/)
+  assert.ok(!withOne.includes('task_set_deadline'))
+  assert.deepEqual(stageNames(' бэкенд/в работе , ,в работе'), ['бэкенд/в работе', 'в работе'])
+})
+
+test('the estimate notification names the hours and where to set the date', () => {
+  const n = estimateNotification({ task_id: 42, title: 'д'.repeat(300), hours: 12, deadline: '2026-12-03T19:00:00+03:00' })
+  assert.ok(n.title.startsWith('Оценка: #42') && n.title.length <= 120)
+  assert.match(n.body, /^12 ч, срок .*Поставьте его в карточке задачи\.$/)
 })

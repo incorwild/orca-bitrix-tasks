@@ -17,6 +17,7 @@ function host(status: unknown, extra: Record<string, unknown> = {}) {
     requests: {
       'tasks.refresh': { count: 3 },
       'task.seen': null,
+      'links.sync': null,
       'task.detail': {
         task: { ...tasks[0], description: 'Форма входа падает с **500**.', creator: 'Анна' },
         comments: [
@@ -127,5 +128,127 @@ test('a long description folds, links get short and comments group by author', a
   assert.deepEqual(view.warnings, [])
   assert.ok(view.find({ type: 'Collapsible', label: 'Описание' }))
   assert.equal(view.findAll({ text: /^Олег · / }).length, 1, 'one heading for two messages')
+  await view.unmount()
+})
+
+test('shows a task in work, opens its worktree and sends a reply', async () => {
+  const calls: unknown[] = []
+  let fail = true
+  const linked = mockHost({
+    storage: { tasks: tasks as never, status: online as never, links: { '42': [{ workspaceId: 'w1', name: 'b24-42-login', project: 'site' }] } },
+    requests: {
+      'tasks.refresh': { count: 3 },
+      'task.seen': null,
+      'links.sync': null,
+      'task.detail': { task: tasks[0], comments: [] },
+      'workspace.show': (i: unknown) => (calls.push(i), null),
+      'task.reply': (i: unknown) => {
+        if (fail) {
+          fail = false
+          throw new Error('мост недоступен')
+        }
+        calls.push(i)
+        return null
+      }
+    }
+  })
+  const view = await mount(panel, { host: linked })
+  assert.ok(view.find({ text: /в работе у агента/ }))
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.deepEqual(view.errors, [])
+  assert.ok(view.find({ text: 'site · b24-42-login' }))
+  await view.press({ role: 'button', text: 'Открыть worktree' })
+
+  await view.type({ label: 'Написать в задачу' }, 'Поле называется icon_url')
+  await view.press({ role: 'button', text: 'Отправить в задачу' })
+  assert.ok(view.find({ text: 'мост недоступен' }))
+  assert.equal(view.valueOf({ label: 'Написать в задачу' }), 'Поле называется icon_url', 'the draft survives')
+  await view.press({ role: 'button', text: 'Отправить в задачу' })
+  assert.ok(view.find({ text: 'Отправлено в чат задачи' }))
+  assert.equal(view.valueOf({ label: 'Написать в задачу' }), '')
+  assert.deepEqual(calls, [{ workspaceId: 'w1' }, { id: '42', text: 'Поле называется icon_url' }])
+  await view.unmount()
+})
+
+test('filters the backend queue and shows the stage in the card', async () => {
+  const staged = [{ ...tasks[0], stage: 'БЭКЭНД/В РАБОТЕ' }, { ...tasks[1], stage: 'БЭКУ' }]
+  const h = mockHost({
+    storage: { tasks: staged as never, status: online as never },
+    requests: { 'tasks.refresh': { count: 2 }, 'task.seen': null, 'links.sync': null, 'task.detail': { task: staged[1], comments: [] }, 'projects.list': [] }
+  })
+  const view = await mount(panel, { host: h })
+  await view.select({ label: 'Фильтр задач' }, 'queue')
+  assert.deepEqual(view.findAll({ type: 'ListItem' }).map((e) => e.label), ['#57 Отчёт по продажам'])
+  await view.press({ type: 'ListItem', label: '#57 Отчёт по продажам' })
+  assert.deepEqual(view.errors, [])
+  assert.ok(view.find({ text: /БЭКУ/ }) || view.find({ type: 'KeyValue' }))
+  await view.press({ role: 'button', text: 'К списку' })
+  await view.select({ label: 'Фильтр задач' }, 'active')
+  await view.unmount()
+})
+
+test('the deadline is set by a press, from the agent proposal or typed hours', async () => {
+  const calls: unknown[] = []
+  const preview = (hours: number) => ({ hours, days: Math.ceil(hours / 8), deadline: `2026-12-0${Math.ceil(hours / 8) + 1}T12:00:00Z`, can_set: true, set: false })
+  const task = { ...tasks[1], chat_id: 9 }
+  const h = mockHost({
+    storage: { tasks: [task] as never, status: online as never },
+    requests: {
+      'tasks.refresh': { count: 1 },
+      'task.seen': null,
+      'links.sync': null,
+      'projects.list': [],
+      'task.detail': { task, comments: [], proposal: { hours: 12, note: 'api 8, тесты 4', preview: preview(12) } },
+      'deadline.preview': (i: { hours: number }) => (calls.push(['preview', i]), preview(i.hours)),
+      'deadline.set': (i: { hours: number }) => (calls.push(['set', i]), { ...preview(i.hours), set: true })
+    }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#57 Отчёт по продажам' })
+  assert.deepEqual(view.errors, [])
+  assert.ok(view.find({ text: /Агент оценил: 12 ч/ }))
+  assert.equal(view.valueOf({ label: 'Часы работы бэкенда' }), '12')
+  assert.deepEqual(calls, [], 'nothing is written by opening a card')
+
+  // Other hours: the old date is not offered until it is recalculated.
+  await view.type({ label: 'Часы работы бэкенда' }, '20', { replace: true })
+  assert.equal(view.find({ role: 'button', text: /Поставить срок/ }), null)
+  await view.press({ role: 'button', text: 'Рассчитать срок' })
+  await view.press({ role: 'button', text: /Поставить срок/ })
+  assert.deepEqual(calls, [
+    ['preview', { id: '57', hours: 20 }],
+    ['set', { id: '57', hours: 20, deadline: preview(20).deadline }]
+  ])
+  assert.ok(view.find({ text: /Крайний срок поставлен/ }))
+  await view.unmount()
+})
+
+test('a reply draft survives going back to the list', async () => {
+  const task = { ...tasks[0], chat_id: 9 }
+  const h = mockHost({
+    storage: { tasks: [task] as never, status: online as never },
+    requests: { 'tasks.refresh': { count: 1 }, 'task.seen': null, 'links.sync': null, 'projects.list': [], 'task.detail': { task, comments: [] } }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  await view.type({ label: 'Написать в задачу' }, 'черновик')
+  await view.press({ role: 'button', text: 'К списку' })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.equal(view.valueOf({ label: 'Написать в задачу' }), 'черновик')
+  assert.equal(view.find({ role: 'button', text: 'Рассчитать срок' }), null, 'the task has a deadline')
+  await view.unmount()
+})
+
+test('a task opened while the panel is hidden stays unread until it shows', async () => {
+  const seen: unknown[] = []
+  const h = mockHost({
+    storage: { tasks: tasks as never, status: online as never },
+    requests: { 'tasks.refresh': { count: 3 }, 'links.sync': null, 'projects.list': [], 'task.seen': (i: unknown) => (seen.push(i), null), 'task.detail': { task: tasks[0], comments: [] } }
+  } as never)
+  const view = await mount(panel, { host: h, visible: false })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.deepEqual(seen, [])
+  await view.setVisible(true)
+  assert.deepEqual(seen, [{ id: '42' }])
   await view.unmount()
 })

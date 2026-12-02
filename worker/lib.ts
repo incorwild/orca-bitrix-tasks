@@ -110,6 +110,23 @@ function taskHeader(t: Task): string[] {
   return lines
 }
 
+/** The agent estimates the backend work and proposes it; only the person sets
+ *  the deadline, in the panel, and never over an existing one. */
+function estimateLines(t: Task): string[] {
+  const estimate = 'Вместе с планом оцени трудозатраты только на бэкенд в человеко-часах с краткой разбивкой.'
+  if (t.deadline)
+    return [`${estimate} Крайний срок уже стоит (${formatDate(t.deadline)}): не меняй его, только скажи, укладываемся ли.`]
+  return [
+    `${estimate} Крайнего срока нет: вызови task_estimate (task_id ${t.id}, hours, breakdown) из MCP bitrix24 ` +
+      'и покажи мне часы и расчётную дату. Срок ставлю я сам кнопкой в панели задач: сам его не меняй.'
+  ]
+}
+
+/** The stage names of the "work stages" setting, in order. */
+export function stageNames(setting: string): string[] {
+  return setting.split(',').map((s) => s.trim()).filter(Boolean)
+}
+
 /** The first message the agent gets when a task is taken into work, at most
  *  PROMPT_MAX characters. The newest comments take up to 40% of the room left
  *  by the fixed lines, the description the rest. \`file\` holds the full text and
@@ -123,7 +140,14 @@ export function agentPrompt(t: Task, comments: Comment[], file?: string): { prom
     'Сделай эту задачу в текущем рабочем дереве. Сначала изучи код и предложи план, если задача неоднозначна.',
     `Если подключён MCP-сервер bitrix24: task_get с task_id ${t.id} даёт задачу целиком, ` +
       (t.chat_id ? `chat_history с dialog_id "chat${t.chat_id}" — обсуждение. ` : '') +
-      'Писать в Битрикс24 без моего подтверждения не нужно.'
+      'Писать в Битрикс24 без моего подтверждения не нужно.',
+    ...estimateLines(t),
+    ...(t.chat_id
+      ? [
+          'Связь с задачей сохраняется, пока она открыта: когда попрошу, читай новые вопросы в чате задачи, ' +
+            `а ответ готовь через propose_reply (dialog_id "chat${t.chat_id}") — он уйдёт после моего подтверждения.`
+        ]
+      : [])
   ].join('\n')
   const cutNote = file
     ? `Описание и комментарии здесь сокращены. Сначала прочитай полный текст: ${file}`
@@ -181,11 +205,12 @@ export function shouldNotify(mode: Notify, kind: string, fields: string[] = []):
   if (mode === 'all') return true
   if (kind === 'created' || kind === 'comment' || kind === 'closed') return true
   // "activity": something (usually a comment) the push missed.
-  return ['status', 'deadline', 'responsible', 'activity'].some((f) => fields.includes(f))
+  return ['status', 'stage', 'deadline', 'responsible', 'activity'].some((f) => fields.includes(f))
 }
 
 const fieldWords: Record<string, string> = {
   status: 'статус',
+  stage: 'стадия',
   deadline: 'срок',
   title: 'название',
   responsible: 'ответственный',
@@ -193,6 +218,27 @@ const fieldWords: Record<string, string> = {
   priority: 'приоритет',
   description: 'описание',
   activity: 'новая активность (вероятно, комментарий)'
+}
+
+/** A task being worked on in a worktree reports every change, unless
+ *  notifications are off. */
+export function notifyMode(mode: Notify, linked: boolean): Notify {
+  return linked && mode === 'important' ? 'all' : mode
+}
+
+/** The notification of a task that has a worktree: names it, and says it can
+ *  go once the task is finished. */
+export function linkedNotification(
+  n: { title: string; body: string },
+  kind: string,
+  status: string,
+  worktree: string
+): { title: string; body: string } {
+  const body =
+    kind === 'closed' && status !== 'deferred'
+      ? `${n.body}. Worktree «${worktree}» можно убрать`
+      : `[${worktree}] ${n.body}`
+  return { title: n.title, body: clip(body, 300) }
 }
 
 /** Notification text for a task.* event payload. */
@@ -229,7 +275,11 @@ function notificationText(
       }
     default: {
       const parts = fields.map((f) => fieldWords[f] ?? f)
-      const extra = fields.includes('status') ? ` → ${statusWord(t.status)}` : ''
+      const now = [
+        fields.includes('status') ? statusWord(t.status) : '',
+        fields.includes('stage') && t.stage ? `«${t.stage}»` : ''
+      ].filter(Boolean)
+      const extra = now.length ? ` → ${now.join(', ')}` : ''
       return { title: `Изменена задача: ${title}`, body: `${parts.join(', ')}${extra}` }
     }
   }
@@ -292,4 +342,15 @@ export function fitList(list: Task[], maxBytes = 240 * 1024): { tasks: Task[]; d
     else hi = mid - 1
   }
   return { tasks: tasks.slice(0, lo), dropped: tasks.length - lo }
+}
+
+/** The notification of an agent's estimate. */
+export function estimateNotification(e: { task_id?: number; title?: string; hours: number; deadline: string }): {
+  title: string
+  body: string
+} {
+  return {
+    title: clip(`Оценка: #${e.task_id} ${e.title ?? ''}`.trim(), TITLE_MAX),
+    body: `${e.hours} ч, срок ${formatDate(e.deadline)}. Поставьте его в карточке задачи.`
+  }
 }

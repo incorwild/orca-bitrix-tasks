@@ -25,6 +25,8 @@ export type Task = {
   creator?: string
   group_id?: number
   group?: string
+  /** Kanban column in the group, by name. */
+  stage?: string
   /** Plain text; the stored list leaves it out. */
   description?: string
 }
@@ -40,7 +42,25 @@ export type BridgeStatus = {
 
 export type Comment = { id: number; author: string; text: string; date: string; system: boolean }
 
-export type TaskDetail = { task: Task; comments: Comment[] }
+export type TaskDetail = { task: Task; comments: Comment[]; proposal?: Proposal }
+
+/** An Orca worktree where a task is being worked on. */
+export type Link = { workspaceId: string; name: string; project?: string }
+/** Kept in storage under `links`, by task id. */
+export type Links = Record<string, Link[]>
+
+/** What a deadline estimate gives (the bridge's tasks.Estimate). */
+export type Estimate = {
+  hours: number
+  days: number
+  deadline: string
+  can_set: boolean
+  set: boolean
+  reason?: string
+}
+
+/** An agent's estimate waiting for the person to set the deadline. */
+export type Proposal = { hours: number; note?: string; preview: Estimate }
 
 export type Project = { id: string; name: string; hostId: string | null }
 
@@ -57,11 +77,18 @@ declare module 'orca' {
       output: { workspaceId: string; surface?: 'chat' | 'terminal'; note?: string }
     }
     'projects.list': { input: Record<string, never>; output: Project[] }
+    'links.sync': { input: Record<string, never>; output: null }
+    'workspace.show': { input: { workspaceId: string }; output: null }
+    'task.reply': { input: { id: string; text: string }; output: null }
+    'deadline.preview': { input: { id: string; hours: number }; output: Estimate }
+    'deadline.set': { input: { id: string; hours: number; deadline: string }; output: Estimate }
     'token.save': { input: { token: string }; output: BridgeStatus }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging
   interface PluginPanelEvents {
     /** A task changed; the list in storage is already updated. */
     'task.changed': { id: string; kind: string }
+    /** The outcome of moving a task's stage after its agent started. */
+    'task.stage': { id: string; stage?: string; previous?: string; note?: string }
   }
 }

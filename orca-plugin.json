@@ -40,9 +40,9 @@
       {
         "key": "bridgeUrl",
         "title": "Адрес b24bridge",
-        "description": "Где слушает мост (LISTEN_ADDR).",
+        "description": "Пусто — адрес из файла ~/.config/b24bridge/url, а если его нет, http://127.0.0.1:3077. Мост на другом компьютере: http://имя:3077.",
         "type": "string",
-        "default": "http://127.0.0.1:3077"
+        "default": ""
       },
       {
         "key": "tokenFile",
@@ -76,6 +76,19 @@
         "default": ""
       },
       {
+        "key": "moveStage",
+        "title": "Менять стадию при запуске агента",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "workStages",
+        "title": "Стадии «в работе»",
+        "description": "Через запятую, по порядку: берётся первая, которая есть в проекте задачи.",
+        "type": "string",
+        "default": "бэкенд/в работе, в работе"
+      },
+      {
         "key": "notify",
         "title": "Уведомления",
         "type": "string",
@@ -91,14 +104,12 @@
         "default": "claude"
       }
     ],
+    "events": [{ "on": "workspace.created" }, { "on": "workspace.removed" }],
     "mcpServers": [
       {
         "name": "bitrix24",
         "command": "b24bridge",
-        "args": ["mcp"],
-        "env": {
-          "B24BRIDGE_URL": "http://127.0.0.1:3077"
-        }
+        "args": ["mcp"]
       }
     ]
   },
@@ -108,6 +119,7 @@
     { "kind": "secrets:own" },
     { "kind": "notifications:show" },
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "workspace:create" },
     { "kind": "agent:launch" }
   ]

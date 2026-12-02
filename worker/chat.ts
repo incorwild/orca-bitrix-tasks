@@ -70,7 +70,7 @@ export class NoCliError extends Error {}
 
 export function createChatWorktree(cli: string, args: string[], signal?: AbortSignal): Promise<ChatLaunch> {
   return new Promise((resolve, reject) => {
-    execFile(cli, args, { timeout: 110_000, maxBuffer: 8 * 1024 * 1024, signal }, (error, stdout) => {
+    execFile(cli, args, { timeout: 90_000, maxBuffer: 8 * 1024 * 1024, signal }, (error, stdout) => {
       if (error?.code === 'ENOENT') return reject(new NoCliError(`не найдена программа ${cli}`))
       // A refusal exits non-zero but still prints the JSON with the reason.
       if (stdout.trim().startsWith('{')) {

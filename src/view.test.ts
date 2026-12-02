@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Task } from './protocol.ts'
-import { filterTasks, groupComments, isLong, isMentionOnly, shortenLinks } from './view.ts'
+import { filterTasks, groupComments, isLong, isMentionOnly, isQueued, parseHours, shortenLinks, stageLine } from './view.ts'
 
 const t = (id: string, status: string, title: string, deadline?: string): Task =>
   ({ id: Number(id), status, title, url: '', deadline }) as Task
@@ -44,4 +44,20 @@ test('long text, comment groups and mention pings', () => {
   assert.equal(isMentionOnly('@Пётр Смирнов'), true)
   assert.equal(isMentionOnly('@Анна, @Олег Иванов!'), true)
   assert.equal(isMentionOnly('@Пётр Смирнов твой чек-лист выполнен'), false)
+})
+
+test('the "Бэку" filter takes tasks of that stage only', () => {
+  const at = (id: number, stage?: string) => ({ id, status: 'pending', title: 't', url: '', stage }) as Task
+  const list = [at(1, 'БЭКУ'), at(2, 'Беку '), at(3, 'БЭКЭНД/В РАБОТЕ'), at(4, 'ФРОНТУ'), at(5)]
+  assert.deepEqual(filterTasks(list, 'queue', '', 0).map((x) => x.id), [1, 2])
+  assert.equal(isQueued(list[4]), false)
+})
+
+test('stage outcome and typed hours', () => {
+  assert.equal(stageLine({ stage: 'В РАБОТЕ' }), 'Стадия: «В РАБОТЕ»')
+  assert.equal(stageLine({ stage: 'Б', previous: 'Ф' }), 'Стадия: «Б» (была «Ф»)')
+  assert.equal(stageLine({ note: 'стадия не изменена: нет' }), 'Стадия не изменена: нет')
+  assert.equal(stageLine({}), '')
+  assert.equal(parseHours(' 1,5 '), 1.5)
+  for (const bad of ['', 'abc', '0', '-2', '5000']) assert.equal(parseHours(bad), null, bad)
 })

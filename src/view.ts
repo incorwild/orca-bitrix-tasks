@@ -1,6 +1,11 @@
 import type { Comment, Task } from './protocol.ts'
 
-export type View = 'active' | 'in_progress' | 'overdue' | 'review'
+export type View = 'active' | 'queue' | 'in_progress' | 'overdue' | 'review'
+
+/** The task waits for the backend: its stage is "Бэку" (any case, "э" or "е"). */
+export function isQueued(t: Task): boolean {
+  return (t.stage ?? '').toLowerCase().replace(/э/g, 'е').trim() === 'беку'
+}
 
 export function isOverdue(t: Task, now: number): boolean {
   if (!t.deadline) return false
@@ -11,6 +16,7 @@ export function isOverdue(t: Task, now: number): boolean {
 export function filterTasks(list: Task[], view: View, query: string, now: number): Task[] {
   const q = query.trim().toLowerCase().replace(/^#/, '')
   return list.filter((t) => {
+    if (view === 'queue' && !isQueued(t)) return false
     if (view === 'in_progress' && t.status !== 'in_progress') return false
     if (view === 'overdue' && !isOverdue(t, now)) return false
     if (view === 'review' && t.status !== 'review') return false
@@ -61,4 +67,17 @@ export function groupComments(comments: Comment[]): { author: string; date: stri
 /** Nothing but "@Имя Фамилия" mentions: a ping, not content. */
 export function isMentionOnly(text: string): boolean {
   return /^(@\p{Lu}[\p{L}-]*(\s+\p{Lu}[\p{L}-]*)?[\s,.!]*)+$/u.test(text.trim())
+}
+
+/** What the panel says about the stage after a start. */
+export function stageLine(r: { stage?: string; previous?: string; note?: string }): string {
+  if (r.note) return r.note.charAt(0).toUpperCase() + r.note.slice(1)
+  if (!r.stage) return ''
+  return `Стадия: «${r.stage}»${r.previous ? ` (была «${r.previous}»)` : ''}`
+}
+
+/** Hours as typed ("12", "1,5"); null when it is not a usable number. */
+export function parseHours(text: string): number | null {
+  const n = Number(text.trim().replace(',', '.'))
+  return text.trim() !== '' && Number.isFinite(n) && n > 0 && n <= 1000 ? n : null
 }

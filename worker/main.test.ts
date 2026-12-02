@@ -1,6 +1,6 @@
 // The worker against a fake b24bridge on localhost: list, the /events
 // stream, notifications, the status bar and "take into work".
-import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -12,6 +12,7 @@ const TOKEN = 'test-token-0123456789'
 function fakeBridge() {
   let stream: ServerResponse | null = null
   const seen: string[] = []
+  let stageAnswer: Record<string, unknown> = { moved: true, stage: 'В РАБОТЕ' }
   // While set, /tasks waits for it: lets a test deliver an event mid re-list.
   let hold: Promise<void> | null = null
   const task42 = {
@@ -31,6 +32,36 @@ function fakeBridge() {
       return json({ tasks: [task42], portal: 'https://p', user_id: 54 })
     }
     if (req.url === '/task/42') return json(task42)
+    const preview = { hours: 12, days: 2, deadline: '2026-12-03T19:00:00+03:00', can_set: true, set: false }
+    if (req.url === '/task/42/estimate') return json({ estimate: { hours: 12, note: 'api' }, preview })
+    if (req.url?.startsWith('/task/42/deadline')) {
+      if (req.method === 'GET') return json(preview)
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        seen.push(`DEADLINE ${raw}`)
+        json({ ...preview, set: true })
+      })
+      return
+    }
+    if (req.url === '/task/42/stage') {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        seen.push(`STAGE ${raw}`)
+        json(stageAnswer)
+      })
+      return
+    }
+    if (req.url === '/send/message') {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        seen.push(`BODY ${req.headers['content-type']} ${raw}`)
+        json({ message_id: 5 })
+      })
+      return
+    }
     if (req.url?.startsWith('/chat/chat420/messages'))
       return json({ messages: [{ id: 1, author_id: 7, text: 'Смотри логи', date: 'd' }], users: [{ id: 7, name: 'Иван' }] })
     if (req.url?.startsWith('/events')) {
@@ -43,6 +74,9 @@ function fakeBridge() {
   })
   return {
     seen,
+    stage(answer: Record<string, unknown>) {
+      stageAnswer = answer
+    },
     describe(text: string) {
       task42.description = text
     },
@@ -285,7 +319,7 @@ async function startWith(settings: Record<string, string>, hostId = 'local') {
     await worker.deactivate()
     bridge.close()
   }
-  return { host, worker, done, start: () => worker.request('task.start', { id: '42', projectId: 'p1', hostId }) }
+  return { bridge, host, worker, done, start: () => worker.request('task.start', { id: '42', projectId: 'p1', hostId }) }
 }
 
 test('starts the agent as a chat through the orca CLI', async () => {
@@ -296,6 +330,9 @@ test('starts the agent as a chat through the orca CLI', async () => {
   const t = await startWith({ orcaCli: cli })
   try {
     assert.deepEqual(await t.start(), { workspaceId: 'p1::/w', surface: 'chat' })
+    await until('the stage outcome', () => t.worker.posts.some((p) => p.event === 'task.stage'))
+    assert.deepEqual(t.worker.posts.find((p) => p.event === 'task.stage')?.payload, { id: '42', stage: 'В РАБОТЕ' })
+    assert.ok(t.bridge.seen.some((x) => x.startsWith('STAGE {"names":')))
     const a = await args()
     assert.deepEqual(a.slice(0, 6), ['worktree', 'create', '--repo', 'id:p1', '--name', 'b24-42-pochinit-vhod'])
     assert.equal(a[a.indexOf('--surface') + 1], 'chat')
@@ -325,6 +362,7 @@ test('reports a terminal fallback and a refusal without starting twice', async (
       (e: Error) => assert.match(e.message, /chat unsupported/)
     )
     assert.equal(b.host.callsOf('workspace.create').length, 0)
+    assert.ok(!b.bridge.seen.some((x) => x.startsWith('STAGE')), 'a failed start leaves the stage alone')
   } finally {
     await b.done()
   }
@@ -345,5 +383,150 @@ test('uses the terminal when there is no CLI or the project is remote', async ()
     assert.deepEqual(await b.start(), { workspaceId: 'ws-term', surface: 'terminal' })
   } finally {
     await b.done()
+  }
+})
+
+test('a task in work: linked, notified with its worktree, replied to', async () => {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const workspace = { id: 'identity:w1', kind: 'worktree', name: 'b24-42-login', project: 'site', projectId: 'p1', path: '/w/b24-42-login', branch: 'refs/heads/b24-42-login', hostId: 'local' }
+  const host = mockHost({
+    settings: { bridgeUrl: url },
+    secrets: { token: TOKEN },
+    results: { 'workspace.list': { workspaces: [workspace], truncated: false }, 'workspace.open': { opened: true } }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('the stream', bridge.connected)
+    const data = () => host.data().storage as Record<string, any>
+    await until('the links', () => data().links?.['42']?.length === 1)
+
+    // A title edit is not "important", but this task has a worktree.
+    bridge.send(1, 'task.updated', ev('updated', { id: 42, title: 'Новое', responsible_id: 54 }, { fields: ['title'] }))
+    await until('the notification', () => host.callsOf('notifications.show').length === 1)
+    assert.match((host.callsOf('notifications.show')[0] as { body: string }).body, /^\[b24-42-login\] /)
+
+    await worker.request('workspace.show', { workspaceId: 'identity:w1' })
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'identity:w1' }])
+
+    await worker.request('task.reply', { id: '42', text: '  готово  ' })
+    assert.ok(bridge.seen.includes('BODY application/json {"dialog_id":"chat420","message":"готово"}'))
+    await worker.request('task.reply', { id: '42', text: '   ' }).then(
+      () => assert.ok(false, 'must fail'),
+      (e: Error) => assert.match(e.message, /Пустое/)
+    )
+    assert.equal(bridge.seen.filter((x) => x === 'POST /send/message').length, 1)
+
+    host.respond('workspace.list', { workspaces: [], truncated: false })
+    await worker.emit('workspace.removed', { workspaceId: 'x', kind: 'worktree', path: '/w/b24-42-login' })
+    assert.deepEqual(data().links, {})
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('the stage outcome follows the start; the switch turns moving off', async () => {
+  const settings = { orcaCli: '/nonexistent/orca', view: 'terminal' }
+  const a = await startWith(settings)
+  try {
+    const stages = () => a.worker.posts.filter((p) => p.event === 'task.stage').map((p) => p.payload)
+    a.bridge.stage({ moved: false, reason: 'в проекте нет стадии' })
+    await a.start()
+    await until('the note', () => stages().length === 1)
+    a.bridge.stage({ moved: true, stage: 'БЭКЭНД/В РАБОТЕ', previous: 'ФРОНТ/В РАБОТЕ' })
+    await a.start()
+    await until('the move', () => stages().length === 2)
+    assert.deepEqual(stages(), [
+      { id: '42', note: 'стадия не изменена: в проекте нет стадии' },
+      { id: '42', stage: 'БЭКЭНД/В РАБОТЕ', previous: 'ФРОНТ/В РАБОТЕ' }
+    ])
+  } finally {
+    await a.done()
+  }
+  const b = await startWith({ ...settings, moveStage: false } as never)
+  try {
+    await b.start()
+    await new Promise((r) => setTimeout(r, 100))
+    assert.ok(!b.bridge.seen.some((x) => x.startsWith('STAGE')))
+  } finally {
+    await b.done()
+  }
+})
+
+test('a second press while the agent starts is refused', async () => {
+  const slow = await fakeCli({ ok: true, result: { launch: { worktreeId: 'w', outcome: { kind: 'structured' } } } })
+  const t = await startWith({ orcaCli: slow.cli })
+  try {
+    const first = t.start()
+    await t.start().then(
+      () => assert.ok(false, 'must be refused'),
+      (e: Error) => assert.match(e.message, /уже запускается/)
+    )
+    await first
+    await t.start() // free again once the first is done
+  } finally {
+    await t.done()
+  }
+})
+
+test('an estimate notifies and the deadline is set only on request', async () => {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const host = mockHost({ settings: { bridgeUrl: url }, secrets: { token: TOKEN } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('the stream', bridge.connected)
+    bridge.send(1, 'task.estimate', { task_id: 42, title: 'Починить вход', hours: 12, days: 2, deadline: '2026-12-03T19:00:00+03:00' })
+    await until('the notification', () => host.callsOf('notifications.show').length === 1)
+    assert.match((host.callsOf('notifications.show')[0] as { title: string }).title, /^Оценка: #42/)
+    assert.deepEqual((host.data().storage as any).unseen, ['42'])
+    assert.equal((host.data().storage as any).tasks.length, 1, 'an estimate does not change the list')
+    assert.deepEqual(worker.posts.at(-1), { event: 'task.changed', payload: { id: '42', kind: 'estimate' } })
+
+    const detail = await worker.request('task.detail', { id: '42' })
+    assert.equal(detail.proposal?.hours, 12)
+    assert.equal(detail.proposal?.preview.days, 2)
+    assert.ok(!bridge.seen.some((x) => x.startsWith('DEADLINE')))
+
+    await worker.request('deadline.preview', { id: '42', hours: 1.5 })
+    assert.ok(bridge.seen.includes('GET /task/42/deadline?hours=1.5'))
+    await worker.request('deadline.set', { id: '42', hours: 12, deadline: '2026-12-03T19:00:00+03:00' })
+    assert.ok(bridge.seen.includes('DEADLINE {"hours":12,"deadline":"2026-12-03T19:00:00+03:00"}'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('the bridge address comes from the setting, then ~/.config/b24bridge/url', async () => {
+  const home = process.env.HOME
+  const dir = await mkdtemp(`${tmpdir()}/b24-url-`)
+  process.env.HOME = dir
+  await mkdir(`${dir}/.config/b24bridge`, { recursive: true })
+  const bridge = fakeBridge()
+  const real = await bridge.listen()
+  const host = mockHost({ settings: { bridgeUrl: '' }, secrets: { token: TOKEN } })
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
+  try {
+    // A file that names the real bridge wins over the built-in address.
+    await writeFile(`${dir}/.config/b24bridge/url`, `${real}/\nignored\n`)
+    worker = await mountWorker(main, { host })
+    await until('the stream', bridge.connected)
+    assert.equal((host.data().storage as any).status.state, 'online')
+    await worker.deactivate()
+    worker = undefined
+
+    // The setting wins over the file.
+    await writeFile(`${dir}/.config/b24bridge/url`, 'http://127.0.0.1:9\n')
+    const set = mockHost({ settings: { bridgeUrl: real }, secrets: { token: TOKEN } })
+    worker = await mountWorker(main, { host: set })
+    await until('online', () => (set.data().storage as any).status?.state === 'online')
+  } finally {
+    process.env.HOME = home
+    await worker?.deactivate()
+    bridge.close()
   }
 })

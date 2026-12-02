@@ -27,17 +27,21 @@ import {
   Skeleton,
   Stack,
   Text,
+  Textarea,
+  update,
   type PanelContext
 } from 'orca'
 import { formatDate, statusWord } from '../worker/lib.ts'
-import type { BridgeStatus, Comment, Project, Task, TaskDetail } from './protocol.ts'
+import type { BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail } from './protocol.ts'
 import {
   filterTasks,
   groupComments,
   isLong,
   isMentionOnly,
   isOverdue,
+  parseHours,
   shortenLinks,
+  stageLine,
   type View
 } from './view.ts'
 
@@ -57,11 +61,54 @@ const busy = atom(false)
 const starting = atom(false)
 const notice = atom<{ tone: 'success' | 'danger'; text: string; at: number } | null>(null)
 const tokenDraft = atom('')
+const links = atom<Links>('links', {}, { persist: 'storage' })
+/** Unsent messages to task chats, by task id. */
+const drafts = atom<Record<string, string>>('drafts', {})
+const sending = atom(false)
+type Result = { id: string; tone: 'success' | 'danger'; text: string }
+const replyResult = atom<Result | null>(null)
+/** The stage outcome of the last start. */
+const stageResult = atom<Result | null>(null)
+// The deadline block of the open task.
+const hours = atom('')
+const estimate = atom<Estimate | null>(null)
+const proposal = atom<Proposal | null>(null)
+const deadlineBusy = atom(false)
+const deadlineResult = atom<Result | null>(null)
+
+/** Read while drawing a card, so that becoming visible redraws it. */
+let visibility: PanelContext['visible'] | null = null
+/** From setup: whether the person can see the panel. */
+let panelVisible: { current: () => boolean } = { current: () => true }
+/** A task that changed while the panel was hidden: still unread. */
+let unreadOpen: string | null = null
+
+/** Marks a task read only when the person can see it. */
+function markSeen(id: string) {
+  if (!panelVisible.current()) {
+    unreadOpen = id
+    return
+  }
+  unreadOpen = null
+  void plugin.request('task.seen', { id }).catch(() => undefined)
+}
+
+/** Shows the agent's proposal, unless the person is typing their own hours. */
+function applyProposal(p: Proposal | undefined) {
+  const before = read(proposal)
+  const untouched = read(hours) === '' || (before !== null && read(hours) === String(before.hours))
+  set(proposal, p ?? null)
+  if (p && untouched) {
+    set(hours, String(p.hours))
+    set(estimate, p.preview)
+  }
+}
 
 const visible = derived(() => filterTasks(read(tasks), read(view), read(query), Date.now()))
 
 const views: { value: View; label: string }[] = [
   { value: 'active', label: 'Все' },
+  { value: 'queue', label: 'Бэку' },
   { value: 'in_progress', label: 'В работе' },
   { value: 'overdue', label: 'Просрочены' },
   { value: 'review', label: 'На контроле' }
@@ -86,14 +133,106 @@ async function refresh() {
   }
 }
 
+/** The open task again, without blanking the card (new comments). */
+async function reload(id: string) {
+  markSeen(id)
+  try {
+    const d = await plugin.request('task.detail', { id })
+    if (read(selected) !== id) return
+    set(detail, d)
+    applyProposal(d.proposal)
+  } catch {
+    // The card keeps what it had; the status line reports a lost bridge.
+  }
+}
+
+function draftOf(id: string | null): string {
+  return (id && read(drafts)[id]) || ''
+}
+
+async function sendReply() {
+  const id = read(selected)
+  const text = draftOf(id).trim()
+  if (!id || !text || read(sending)) return
+  set(sending, true)
+  set(replyResult, null)
+  try {
+    await plugin.request('task.reply', { id, text })
+    update(drafts, (all) => ({ ...all, [id]: '' }))
+    set(replyResult, { id, tone: 'success', text: 'Отправлено в чат задачи' })
+    if (read(selected) === id) await reload(id)
+  } catch (e) {
+    // The draft stays for another try.
+    set(replyResult, { id, tone: 'danger', text: message(e) })
+  } finally {
+    set(sending, false)
+  }
+}
+
+async function showWorkspace(workspaceId: string) {
+  set(notice, null)
+  try {
+    await plugin.request('workspace.show', { workspaceId })
+  } catch (e) {
+    fail(message(e))
+    void plugin.request('links.sync', {}).catch(() => undefined)
+  }
+}
+
+async function calculate() {
+  const id = read(selected)
+  const n = parseHours(read(hours))
+  if (!id || n === null || read(deadlineBusy)) return
+  set(deadlineBusy, true)
+  set(deadlineResult, null)
+  try {
+    const e = await plugin.request('deadline.preview', { id, hours: n })
+    if (read(selected) === id && parseHours(read(hours)) === n) set(estimate, e)
+  } catch (e) {
+    set(deadlineResult, { id, tone: 'danger', text: message(e) })
+  } finally {
+    set(deadlineBusy, false)
+  }
+}
+
+async function setDeadline() {
+  const id = read(selected)
+  const e = read(estimate)
+  if (!id || !e || read(deadlineBusy)) return
+  set(deadlineBusy, true)
+  set(deadlineResult, null)
+  try {
+    const r = await plugin.request('deadline.set', { id, hours: e.hours, deadline: e.deadline })
+    if (r.set) {
+      set(deadlineResult, { id, tone: 'success', text: `Крайний срок поставлен: ${formatDate(r.deadline)}` })
+      await reload(id)
+      return
+    }
+    if (read(selected) === id) set(estimate, r)
+    set(deadlineResult, { id, tone: 'danger', text: `Срок не поставлен: ${r.reason ?? 'причина неизвестна'}` })
+  } catch (err) {
+    set(deadlineResult, { id, tone: 'danger', text: message(err) })
+  } finally {
+    set(deadlineBusy, false)
+  }
+}
+
 async function open(id: string) {
+  if (read(selected) !== id) {
+    set(hours, '')
+    set(estimate, null)
+    set(proposal, null)
+  }
   set(selected, id)
+  void plugin.request('links.sync', {}).catch(() => undefined)
   set(detail, null)
   set(detailError, null)
   set(notice, null)
-  void plugin.request('task.seen', { id }).catch(() => undefined)
+  markSeen(id)
   try {
-    set(detail, await plugin.request('task.detail', { id }))
+    const d = await plugin.request('task.detail', { id })
+    set(detail, d)
+    applyProposal(d.proposal)
   } catch (e) {
     set(detailError, message(e))
   }
@@ -114,13 +253,17 @@ async function start() {
   if (!d || !p || read(starting)) return
   set(starting, true)
   set(notice, null)
+  set(stageResult, null)
   try {
     const r = await plugin.request('task.start', { id: String(d.task.id), projectId: p.id, hostId: p.hostId }, { timeoutMs: 120_000 })
     const how = r.surface === 'chat' ? ' в чате' : ''
     const text = `Создан worktree в «${p.name}», агент${how} получил задачу${r.note ? `. Внимание: ${r.note}` : ''}`
     set(notice, { tone: 'success', text, at: Date.now() })
   } catch (e) {
-    fail(message(e))
+    // After a timeout the worktree may exist: the links show it.
+    void plugin.request('links.sync', {}).catch(() => undefined)
+    const timedOut = (e as { code?: string }).code === 'timeout'
+    fail(timedOut ? 'Orca ещё запускает агента. Не нажимайте повторно: проверьте список worktree.' : message(e))
   } finally {
     set(starting, false)
   }
@@ -156,9 +299,15 @@ function message(e: unknown): string {
 }
 
 export function setup(ctx: PanelContext) {
+  panelVisible = { current: () => read(ctx.visible) }
+  visibility = ctx.visible
   ctx.subscriptions.push(
     plugin.on('task.changed', ({ id }) => {
-      if (read(selected) === id) void open(id)
+      if (read(selected) === id) void reload(id)
+    }),
+    plugin.on('task.stage', (r) => {
+      const text = stageLine(r)
+      if (text) set(stageResult, { id: r.id, tone: r.note ? 'danger' : 'success', text })
     })
   )
   // Wakes the worker (it starts on the first request) and syncs once.
@@ -227,20 +376,28 @@ function Problems() {
 function TaskList() {
   const list = read(visible)
   const fresh = new Set(read(unseen))
+  const working = read(links)
   if (read(status) === null) return <Skeleton shape="text" lines={4} label="Загрузка задач" />
   if (list.length === 0)
     return (
       <EmptyState
         icon="check"
         title={read(query) ? 'Ничего не найдено' : 'Задач нет'}
-        description={read(view) === 'active' ? 'Активных задач, где вы участвуете, нет.' : undefined}
+        description={
+          read(view) === 'active'
+            ? 'Активных задач, где вы участвуете, нет.'
+            : read(view) === 'queue'
+              ? 'Среди ваших задач нет стоящих на стадии «Бэку».'
+              : undefined
+        }
       />
     )
   return (
     <List label="Задачи">
       {list.map((t) => {
         const id = String(t.id)
-        const parts = [statusWord(t.status)]
+        const linked = Boolean(working[id]?.length)
+        const parts = [...(linked ? ['в работе у агента'] : []), statusWord(t.status)]
         if (t.deadline) parts.push(`до ${formatDate(t.deadline)}`)
         if (t.responsible && t.my_role !== 'responsible') parts.push(t.responsible)
         return (
@@ -251,7 +408,9 @@ function TaskList() {
                 ? 'bell'
                 : isOverdue(t, Date.now())
                   ? 'warning'
-                  : t.status === 'in_progress'
+                  : linked
+                    ? 'branch'
+                    : t.status === 'in_progress'
                     ? 'play'
                     : t.status === 'review'
                       ? 'check'
@@ -264,6 +423,114 @@ function TaskList() {
         )
       })}
     </List>
+  )
+}
+
+/** Where the task is being worked on; starting another agent folds away. */
+function Work({ taskId }: { taskId: number }) {
+  const mine = read(links)[String(taskId)] ?? []
+  // The result of a start stays in sight when the block below folds away.
+  if (mine.length === 0)
+    return (
+      <Stack gap="sm" align="stretch">
+        <StartWork />
+        <Notice />
+        <StageNote taskId={taskId} />
+      </Stack>
+    )
+  return (
+    <Stack gap="sm" align="stretch">
+      <Heading level={3}>В работе</Heading>
+      {mine.map((l) => (
+        <Stack gap="xs" align="stretch" key={l.workspaceId}>
+          <Button icon="branch" onPress={() => void showWorkspace(l.workspaceId)}>
+            Открыть worktree
+          </Button>
+          <Text muted size="xs">
+            {l.project ? `${l.project} · ${l.name}` : l.name}
+          </Text>
+        </Stack>
+      ))}
+      <Notice />
+      <StageNote taskId={taskId} />
+      <Collapsible key={`start-${taskId}`} title="Запустить ещё одного агента">
+        <StartWork />
+      </Collapsible>
+    </Stack>
+  )
+}
+
+function ResultLine({ result, id }: { result: Result | null; id: string }) {
+  return result && result.id === id ? <Text tone={result.tone}>{result.text}</Text> : null
+}
+
+function StageNote({ taskId }: { taskId: number }) {
+  return <ResultLine result={read(stageResult)} id={String(taskId)} />
+}
+
+/** For a task without a deadline: the estimate in hours, the date it gives and
+ *  the press that writes it to Bitrix24. */
+function Deadline({ task }: { task: Task }) {
+  const id = String(task.id)
+  if (task.deadline) return <ResultLine result={read(deadlineResult)} id={id} />
+  const agent = read(proposal)
+  const e = read(estimate)
+  const n = parseHours(read(hours))
+  const current = e !== null && e.hours === n
+  return (
+    <Stack gap="xs" align="stretch">
+      <Heading level={3}>Крайний срок</Heading>
+      {agent ? (
+        <Text size="sm">
+          {`Агент оценил: ${agent.hours} ч.`}
+          {agent.note ? ` ${agent.note}` : ''}
+        </Text>
+      ) : null}
+      <Input
+        label="Часы работы бэкенда"
+        placeholder="Например, 12"
+        value={read(hours)}
+        onChange={(v) => set(hours, v)}
+        onSubmit={() => void calculate()}
+      />
+      {current && e.can_set ? (
+        <Button icon="calendar" disabled={read(deadlineBusy)} onPress={() => void setDeadline()}>
+          {`Поставить срок: ${formatDate(e.deadline)}`}
+        </Button>
+      ) : (
+        <Button disabled={read(deadlineBusy) || n === null} onPress={() => void calculate()}>
+          Рассчитать срок
+        </Button>
+      )}
+      {current && !e.can_set && e.reason ? (
+        <Text muted size="xs">
+          {e.reason}
+        </Text>
+      ) : null}
+      <ResultLine result={read(deadlineResult)} id={id} />
+    </Stack>
+  )
+}
+
+function Reply() {
+  const id = read(selected)
+  const text = draftOf(id)
+  return (
+    <Stack gap="xs" align="stretch">
+      <Textarea
+        label="Написать в задачу"
+        placeholder="Сообщение в чат задачи от вашего имени"
+        rows={3}
+        maxLength={4000}
+        value={text}
+        onChange={(v) => id && update(drafts, (all) => ({ ...all, [id]: v }))}
+        onSubmit={() => void sendReply()}
+      />
+      <Button icon="upload" disabled={read(sending) || !text.trim()} onPress={() => void sendReply()}>
+        {read(sending) ? 'Отправляю…' : 'Отправить в задачу'}
+      </Button>
+      <ResultLine result={read(replyResult)} id={id ?? ''} />
+    </Stack>
   )
 }
 
@@ -300,7 +567,6 @@ function StartWork() {
           ) : null}
         </Stack>
       )}
-      <Notice />
     </Stack>
   )
 }
@@ -391,6 +657,10 @@ function TaskCard() {
       </Stack>
     )
   const t = d.task
+  // A change that came while the panel was hidden is read once it shows.
+  if (visibility && read(visibility) && unreadOpen === String(t.id)) {
+    queueMicrotask(() => unreadOpen === String(t.id) && markSeen(String(t.id)))
+  }
   const items = [
     { label: 'Статус', value: statusWord(t.status), tone: isOverdue(t, Date.now()) ? ('danger' as const) : undefined },
     ...(t.deadline
@@ -398,7 +668,8 @@ function TaskCard() {
       : []),
     ...(t.creator ? [{ label: 'Постановщик', value: t.creator }] : []),
     ...(t.responsible ? [{ label: 'Ответственный', value: t.responsible }] : []),
-    ...(t.group ? [{ label: 'Проект', value: t.group }] : [])
+    ...(t.group ? [{ label: 'Проект', value: t.group }] : []),
+    ...(t.stage ? [{ label: 'Стадия', value: t.stage }] : [])
   ]
   return (
     <Stack gap="md">
@@ -407,10 +678,12 @@ function TaskCard() {
         #{String(t.id)} {t.title}
       </Heading>
       <KeyValue items={items} />
-      <StartWork />
+      <Work taskId={t.id} />
+      <Deadline task={t} />
       <Separator />
       <Description task={t} />
       <Comments taskId={t.id} comments={d.comments.filter((c) => !c.system).slice(-15)} />
+      {t.chat_id ? <Reply /> : null}
     </Stack>
   )
 }

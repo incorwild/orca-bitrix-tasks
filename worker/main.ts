@@ -4,21 +4,26 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { BridgeStatus, Project, Task } from '../src/protocol.ts'
+import type { BridgeStatus, Estimate, Links, Project, Proposal, Task } from '../src/protocol.ts'
 import {
   agentPrompt,
   applyChange,
+  estimateNotification,
   fitList,
   fullTaskText,
   hasRole,
+  linkedNotification,
   notification,
+  notifyMode,
   parseMessages,
   shouldNotify,
   SseParser,
+  stageNames,
   workspaceName,
   type Notify
 } from './lib.ts'
 import { chatArgs, createChatWorktree, NoCliError, orcaCliPath } from './chat.ts'
+import { computeLinks } from './links.ts'
 
 type Config = { url: string; token: string | null; roles: string; notify: Notify; agent: string }
 
@@ -58,9 +63,33 @@ export default async function activate(orca: OrcaWorkerApi) {
     return tasks
   }
 
+  /** Rebuilds `links` from Orca's worktrees; on failure the last ones stay. */
+  async function syncLinks(): Promise<Links> {
+    try {
+      const r = await orca.host.call('workspace.list', {})
+      const remembered = ((await orca.storage.get('workspaces')) as Record<string, string> | null) ?? {}
+      const links = computeLinks(r.workspaces, remembered)
+      await orca.storage.set('links', links)
+      return links
+    } catch (e) {
+      orca.log(`links: ${e}`)
+      return ((await orca.storage.get('links')) as Links | null) ?? {}
+    }
+  }
+
+  /** The setting, else the first line of ~/.config/b24bridge/url (which
+   *  `b24bridge mcp` reads too), else a bridge on this computer. */
+  async function bridgeUrl(setting: string): Promise<string> {
+    if (setting.trim()) return setting.trim()
+    const fromFile = await readFile(`${homedir()}/.config/b24bridge/url`, 'utf8')
+      .then((t) => t.split('\n')[0].trim())
+      .catch(() => '')
+    return /^https?:\/\/\S+$/.test(fromFile) ? fromFile : 'http://127.0.0.1:3077'
+  }
+
   async function config(): Promise<Config> {
     const s = await orca.settings.get()
-    const url = String(s.bridgeUrl || 'http://127.0.0.1:3077').replace(/\/+$/, '')
+    const url = (await bridgeUrl(String(s.bridgeUrl ?? ''))).replace(/\/+$/, '')
     let token = await orca.secrets.get('token').catch(() => null)
     if (!token) {
       const file = String(s.tokenFile || '~/.config/b24bridge/token').replace(/^~(?=\/|$)/, homedir())
@@ -167,6 +196,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     unseen = new Set([...unseen].filter((id) => ids.has(id)))
     await saveUnseen()
     await setStatus({ state: 'online', syncedAt: Date.now(), portal: r.portal })
+    await syncLinks()
     return list.length
   }
 
@@ -198,9 +228,27 @@ export default async function activate(orca: OrcaWorkerApi) {
     await saveUnseen()
     await updateStatusBar()
     orca.panels.post('task.changed', { id, kind: c.kind })
-    if (shouldNotify(cfg.notify, c.kind, c.fields)) {
-      const n = notification(c.kind, t, c.fields, c.comment)
+    const link = (await syncLinks())[id]?.[0]
+    if (shouldNotify(notifyMode(cfg.notify, Boolean(link)), c.kind, c.fields)) {
+      const plain = notification(c.kind, t, c.fields, c.comment)
+      const n = link ? linkedNotification(plain, c.kind, t.status, link.name) : plain
       await orca.host.call('notifications.show', n).catch((e) => orca.log(`notify: ${e}`))
+    }
+  }
+
+  /** An agent proposed an estimate: tell the person, who sets the deadline. */
+  async function onEstimate(e: Estimate & { task_id: number; title?: string }) {
+    const cfg = await config()
+    const id = String(e.task_id)
+    const listed = await withTasks((list) => list.some((t) => String(t.id) === id))
+    if (listed) {
+      unseen.add(id)
+      await saveUnseen()
+      await updateStatusBar()
+    }
+    orca.panels.post('task.changed', { id, kind: 'estimate' })
+    if (cfg.notify !== 'off') {
+      await orca.host.call('notifications.show', estimateNotification(e)).catch((err) => orca.log(`notify: ${err}`))
     }
   }
 
@@ -248,7 +296,9 @@ export default async function activate(orca: OrcaWorkerApi) {
                 await refresh().catch(() => undefined)
               }
               if (id) lastId = id
-              if (ev.event.startsWith('task.')) {
+              if (ev.event === 'task.estimate') {
+                await onEstimate(JSON.parse(ev.data)).catch((e) => orca.log(`estimate: ${e}`))
+              } else if (ev.event.startsWith('task.')) {
                 await onTaskEvent(JSON.parse(ev.data)).catch((e) => orca.log(`task event: ${e}`))
               } else if (ev.event === 'session.logged_out') {
                 await setStatus({ state: 'logged_out', message: 'Мост потерял сессию Битрикс24' })
@@ -301,8 +351,29 @@ export default async function activate(orca: OrcaWorkerApi) {
       const raw = await api<unknown>(`/chat/chat${task.chat_id}/messages?limit=30`).catch(() => null)
       comments = raw ? parseMessages(raw) : []
     }
-    return { task, comments }
+    // An older bridge has no proposals: the card then shows none.
+    const p = await api<{ estimate: { hours: number; note?: string } | null; preview?: Estimate }>(
+      `/task/${encodeURIComponent(id)}/estimate`
+    ).catch(() => null)
+    const proposal: Proposal | undefined =
+      p?.estimate && p.preview
+        ? { hours: p.estimate.hours, preview: p.preview, ...(p.estimate.note ? { note: p.estimate.note } : {}) }
+        : undefined
+    return { task, comments, ...(proposal ? { proposal } : {}) }
   })
+
+  orca.panels.handle('deadline.preview', async ({ id, hours }) =>
+    api<Estimate>(`/task/${encodeURIComponent(id)}/deadline?hours=${encodeURIComponent(hours)}`)
+  )
+
+  // Only a press in the panel reaches this; agents have no tool for it.
+  orca.panels.handle('deadline.set', async ({ id, hours, deadline }) =>
+    api<Estimate>(`/task/${encodeURIComponent(id)}/deadline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hours, deadline })
+    })
+  )
 
   orca.panels.handle('projects.list', async () => {
     const r = await orca.host.call('project.list', {})
@@ -312,7 +383,23 @@ export default async function activate(orca: OrcaWorkerApi) {
     return projects
   })
 
-  orca.panels.handle('task.start', async ({ id, projectId, hostId }) => {
+  // Tasks whose agent is being started: a second press must not start another.
+  const startingTasks = new Set<string>()
+
+  orca.panels.handle('task.start', async (input) => {
+    const id = String(input.id)
+    if (startingTasks.has(id)) {
+      throw Object.assign(new Error('Агент по этой задаче уже запускается, подождите'), { code: 'conflict' })
+    }
+    startingTasks.add(id)
+    try {
+      return await startTask(input)
+    } finally {
+      startingTasks.delete(id)
+    }
+  })
+
+  async function startTask({ id, projectId, hostId }: { id: string; projectId: string; hostId?: string | null }) {
     const cfg = await config()
     const task = await api<Task>(`/task/${encodeURIComponent(id)}`, {}, cfg)
     let comments: ReturnType<typeof parseMessages> = []
@@ -365,13 +452,82 @@ export default async function activate(orca: OrcaWorkerApi) {
     const links = ((await orca.storage.get('workspaces')) as Record<string, string> | null) ?? {}
     links[String(task.id)] = started.workspaceId
     await orca.storage.set('workspaces', links)
+    await syncLinks()
+    // Not awaited: the panel stops waiting after two minutes, and the worktree
+    // exists already. The outcome follows as `task.stage`.
+    if (settings.moveStage !== false) {
+      const taskId = String(task.id)
+      void moveStage(taskId, String(settings.workStages ?? ''), cfg).then((r) =>
+        orca.panels.post('task.stage', { id: taskId, ...r })
+      )
+    }
     // Panel answers are JSON: no undefined keys.
     return {
       workspaceId: started.workspaceId,
       surface: started.surface,
       ...(started.note ? { note: started.note } : {})
     }
+  }
+
+  /** Marks the task as being worked on. The agent already runs, so a failure
+   *  is only reported. */
+  async function moveStage(
+    id: string,
+    setting: string,
+    cfg: Config
+  ): Promise<{ stage?: string; previous?: string; note?: string }> {
+    try {
+      const r = await api<{ moved: boolean; stage?: string; previous?: string; reason?: string }>(
+        `/task/${encodeURIComponent(id)}/stage`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names: stageNames(setting) })
+        },
+        cfg
+      )
+      if (r.moved || r.reason === 'уже на этой стадии') {
+        return { ...(r.stage ? { stage: r.stage } : {}), ...(r.previous ? { previous: r.previous } : {}) }
+      }
+      return { note: `стадия не изменена: ${r.reason ?? 'причина неизвестна'}` }
+    } catch (e) {
+      orca.log(`task ${id}: stage: ${e}`)
+      return { note: `стадия не изменена: ${(e as Error).message}` }
+    }
+  }
+
+  orca.panels.handle('links.sync', async () => {
+    await syncLinks()
+    return null
   })
+
+  orca.panels.handle('workspace.show', async ({ workspaceId }) => {
+    await orca.host.call('workspace.open', { workspaceId })
+    return null
+  })
+
+  // The person's own words, sent to the task chat as them.
+  orca.panels.handle('task.reply', async ({ id, text }) => {
+    const message = text.trim()
+    if (!message) throw Object.assign(new Error('Пустое сообщение'), { code: 'invalid_params' })
+    const cfg = await config()
+    // The chat comes from the bridge, not from the caller.
+    const task = await api<Task>(`/task/${encodeURIComponent(id)}`, {}, cfg)
+    if (!task.chat_id) throw new Error('У задачи нет чата')
+    await api(
+      '/send/message',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dialog_id: `chat${task.chat_id}`, message })
+      },
+      cfg
+    )
+    return null
+  })
+
+  orca.events.on('workspace.created', async () => void (await syncLinks()))
+  orca.events.on('workspace.removed', async () => void (await syncLinks()))
 
   orca.panels.handle('token.save', async ({ token }) => {
     const t = token.trim()
