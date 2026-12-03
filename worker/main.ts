@@ -4,11 +4,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { BridgeStatus, Estimate, Links, Project, Proposal, Task } from '../src/protocol.ts'
+import type { BridgeStatus, Estimate, Links, Project, Proposal, Task, TaskResult } from '../src/protocol.ts'
 import {
   agentPrompt,
   applyChange,
   estimateNotification,
+  finishLines,
   fitList,
   fullTaskText,
   hasRole,
@@ -20,6 +21,7 @@ import {
   SseParser,
   stageNames,
   repoRules,
+  resultNotification,
   type Notify
 } from './lib.ts'
 import { chatArgs, createChatWorktree, NoCliError, orcaCliPath, orcaJson } from './chat.ts'
@@ -254,6 +256,22 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
+  /** An agent saved the result of a task: tell the person. */
+  async function onResult(e: { task_id: number; title?: string; text: string }) {
+    const cfg = await config()
+    const id = String(e.task_id)
+    const listed = await withTasks((list) => list.some((t) => String(t.id) === id))
+    if (listed) {
+      unseen.add(id)
+      await saveUnseen()
+      await updateStatusBar()
+    }
+    orca.panels.post('task.changed', { id, kind: 'result' })
+    if (cfg.notify !== 'off') {
+      await orca.host.call('notifications.show', resultNotification(e)).catch((err) => orca.log(`notify: ${err}`))
+    }
+  }
+
   // Follows /events until the worker stops; reconnects with backoff.
   async function follow() {
     let delay = 1000
@@ -298,7 +316,9 @@ export default async function activate(orca: OrcaWorkerApi) {
                 await refresh().catch(() => undefined)
               }
               if (id) lastId = id
-              if (ev.event === 'task.estimate') {
+              if (ev.event === 'task.result') {
+                await onResult(JSON.parse(ev.data)).catch((e) => orca.log(`result: ${e}`))
+              } else if (ev.event === 'task.estimate') {
                 await onEstimate(JSON.parse(ev.data)).catch((e) => orca.log(`estimate: ${e}`))
               } else if (ev.event.startsWith('task.')) {
                 await onTaskEvent(JSON.parse(ev.data)).catch((e) => orca.log(`task event: ${e}`))
@@ -361,7 +381,18 @@ export default async function activate(orca: OrcaWorkerApi) {
       p?.estimate && p.preview
         ? { hours: p.estimate.hours, preview: p.preview, ...(p.estimate.note ? { note: p.estimate.note } : {}) }
         : undefined
-    return { task, comments, ...(proposal ? { proposal } : {}) }
+    const res = await api<{ result: TaskResult | null }>(`/task/${encodeURIComponent(id)}/result`).catch(() => null)
+    return { task, comments, ...(proposal ? { proposal } : {}), ...(res?.result ? { result: res.result } : {}) }
+  })
+
+  // The person's own words for the result block.
+  orca.panels.handle('result.save', async ({ id, text }) => {
+    const r = await api<{ result: TaskResult }>(`/task/${encodeURIComponent(id)}/result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    })
+    return r.result
   })
 
   orca.panels.handle('deadline.preview', async ({ id, hours }) =>
@@ -443,16 +474,18 @@ export default async function activate(orca: OrcaWorkerApi) {
       comments = raw ? parseMessages(raw) : []
     }
     const rules = base ? repoRules(base) : undefined
+    const reviewer = String(settings.reviewer ?? 'Ревьюер').trim()
+    const finish = finishLines(task, reviewer, String(settings.reviewerHost ?? '').trim(), environment ?? '')
     // A long task does not fit in the prompt: leave the full text in a file
     // the agent can read (only when the workspace is on this machine).
-    let { prompt, truncated } = agentPrompt(task, comments, undefined, rules)
+    let { prompt, truncated } = agentPrompt(task, comments, undefined, rules, finish)
     if (truncated && !environment && (!hostId || hostId === 'local')) {
       const dir = `${homedir()}/.cache/orca-bitrix-tasks`
       const file = `${dir}/task-${Number(task.id)}.md`
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
         await writeFile(file, fullTaskText(task, comments), { mode: 0o600 })
-        prompt = agentPrompt(task, comments, file, rules).prompt
+        prompt = agentPrompt(task, comments, file, rules, finish).prompt
       } catch (e) {
         orca.log(`task ${task.id}: full text not saved: ${e}`)
       }

@@ -32,7 +32,7 @@ import {
   type PanelContext
 } from 'orca'
 import { formatDate, statusWord } from '../worker/lib.ts'
-import type { BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail } from './protocol.ts'
+import type { BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail, TaskResult } from './protocol.ts'
 import {
   filterTasks,
   groupComments,
@@ -71,6 +71,7 @@ const drafts = atom<Record<string, string>>('drafts', {})
 const sending = atom(false)
 type Result = { id: string; tone: 'success' | 'danger'; text: string }
 const replyResult = atom<Result | null>(null)
+const resultNote = atom<Result | null>(null)
 /** The stage outcome of the last start. */
 const stageResult = atom<Result | null>(null)
 // The deadline block of the open task.
@@ -78,6 +79,10 @@ const hours = atom('')
 const estimate = atom<Estimate | null>(null)
 const proposal = atom<Proposal | null>(null)
 const deadlineBusy = atom(false)
+// The result block of the open task.
+const resultText = atom('')
+const saved = atom<TaskResult | null>(null)
+const resultBusy = atom(false)
 const deadlineResult = atom<Result | null>(null)
 
 /** Read while drawing a card, so that becoming visible redraws it. */
@@ -95,6 +100,14 @@ function markSeen(id: string) {
   }
   unreadOpen = null
   void plugin.request('task.seen', { id }).catch(() => undefined)
+}
+
+/** Shows the saved result, unless the person is typing in the block. */
+function applyResult(r: TaskResult | undefined) {
+  const before = read(saved)
+  const untouched = read(resultText) === '' || (before !== null && read(resultText) === before.text)
+  set(saved, r ?? null)
+  if (untouched) set(resultText, r?.text ?? '')
 }
 
 /** Shows the agent's proposal, unless the person is typing their own hours. */
@@ -145,6 +158,7 @@ async function reload(id: string) {
     if (read(selected) !== id) return
     set(detail, d)
     applyProposal(d.proposal)
+    applyResult(d.result)
   } catch {
     // The card keeps what it had; the status line reports a lost bridge.
   }
@@ -180,6 +194,27 @@ async function showWorkspace(workspaceId: string) {
   } catch (e) {
     fail(message(e))
     void plugin.request('links.sync', {}).catch(() => undefined)
+  }
+}
+
+async function saveResult() {
+  const id = read(selected)
+  const text = read(resultText).trim()
+  if (!id || !text || read(resultBusy)) return
+  set(resultBusy, true)
+  set(resultNote, null)
+  try {
+    const r = await plugin.request('result.save', { id, text })
+    set(resultNote, { id, tone: 'success', text: 'Результат сохранён' })
+    if (read(selected) === id) {
+      set(saved, r)
+      set(resultText, r.text)
+    }
+  } catch (e) {
+    // The text stays for another try.
+    set(resultNote, { id, tone: 'danger', text: message(e) })
+  } finally {
+    set(resultBusy, false)
   }
 }
 
@@ -226,6 +261,8 @@ async function open(id: string) {
     set(hours, '')
     set(estimate, null)
     set(proposal, null)
+    set(resultText, '')
+    set(saved, null)
   }
   set(selected, id)
   void plugin.request('links.sync', {}).catch(() => undefined)
@@ -237,6 +274,7 @@ async function open(id: string) {
     const d = await plugin.request('task.detail', { id })
     set(detail, d)
     applyProposal(d.proposal)
+    applyResult(d.result)
   } catch (e) {
     set(detailError, message(e))
   }
@@ -547,6 +585,43 @@ function Deadline({ task }: { task: Task }) {
   )
 }
 
+/** What was done: the agent writes it when it finishes; the person can add to
+ *  it or write it themselves. */
+function ResultBlock({ task }: { task: Task }) {
+  const id = String(task.id)
+  const s = read(saved)
+  const text = read(resultText)
+  const changed = text.trim() !== '' && text.trim() !== (s?.text ?? '')
+  const who = s ? `${s.by === 'agent' ? 'Записал агент' : 'Ваша запись'} · ${formatDate(s.updated_at)}${s.branch ? ` · ветка ${s.branch}` : ''}` : ''
+  return (
+    <Stack gap="xs" align="stretch">
+      <Heading level={3}>Результат</Heading>
+      {s ? (
+        <Text muted size="xs">
+          {who}
+        </Text>
+      ) : (
+        <Text muted size="xs">
+          Пока пусто: агент запишет итог, когда закончит, или напишите сами.
+        </Text>
+      )}
+      <Textarea
+        label="Результат"
+        labelHidden
+        placeholder="Что сделано, какие файлы, на что смотреть"
+        rows={5}
+        maxLength={6000}
+        value={text}
+        onChange={(v) => set(resultText, v)}
+      />
+      <Button disabled={read(resultBusy) || !changed} onPress={() => void saveResult()}>
+        {read(resultBusy) ? 'Сохраняю…' : 'Сохранить результат'}
+      </Button>
+      <ResultLine result={read(resultNote)} id={id} />
+    </Stack>
+  )
+}
+
 function Reply() {
   const id = read(selected)
   const text = draftOf(id)
@@ -725,6 +800,7 @@ function TaskCard() {
       <KeyValue items={items} />
       <Work taskId={t.id} />
       <Deadline task={t} />
+      <ResultBlock task={t} />
       <Separator />
       <Description task={t} />
       <Comments taskId={t.id} comments={d.comments.filter((c) => !c.system).slice(-15)} />

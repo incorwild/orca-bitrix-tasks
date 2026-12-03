@@ -61,8 +61,7 @@ export function repoRules(base: string): string {
   return (
     `Правила репозитория: рабочая ветка уже создана от ${base}, работай только в ней. Не трогай ${short} и master, ` +
     'не делай merge и force-push. Автотестов в проекте нет: проверяй изменённое через ruby -c и rubocop по изменённым файлам ' +
-    'и перечитай свой diff. Закончив, закоммить (понятное сообщение), запушь ветку (git push -u origin HEAD) и коротко ' +
-    'напиши итог: что сделано, какие файлы, на что смотреть при проверке.'
+    'и перечитай свой diff. Коммить с понятным сообщением, ветку пушь командой git push -u origin HEAD.'
   )
 }
 
@@ -134,6 +133,25 @@ function estimateLines(t: Task): string[] {
   ]
 }
 
+/** How the agent ends: commit, ask the reviewer bot, write the result, tell
+ *  the task chat. Orca bots answer by mail, which wakes the agent. */
+export function finishLines(t: Task, reviewer: string, reviewerHost = '', environment = ''): string[] {
+  const on = reviewerHost && reviewerHost !== environment ? `--on ${reviewerHost} ` : ''
+  const steps = [
+    'закоммить и запушь ветку',
+    ...(reviewer
+      ? [
+          `попроси бота «${reviewer}» проверить результат: orca orchestration send ${on}--to "bot:${reviewer}" --type question ` +
+            `--subject "Проверь результат по задаче #${t.id}" --body "<ветка, путь worktree, что сделано, на что смотреть>"; ` +
+            'его замечания придут тебе письмом: исправь существенное и повтори проверку (не больше двух кругов)'
+        ]
+      : []),
+    `запиши итог через task_result (task_id ${t.id}; что сделано, файлы, вердикт ревьюера, ветка): он появится в блоке «Результат» карточки задачи`,
+    ...(t.chat_id ? ['одной строкой отпиши в чат задачи через task_note, что готово' + (reviewer ? ' и проверено' : '')] : [])
+  ]
+  return ['Когда закончишь: ' + steps.map((s, i) => `${i + 1}) ${s}`).join('; ') + '.']
+}
+
 /** The stage names of the "work stages" setting, in order. */
 export function stageNames(setting: string): string[] {
   return setting.split(',').map((s) => s.trim()).filter(Boolean)
@@ -147,7 +165,8 @@ export function agentPrompt(
   t: Task,
   comments: Comment[],
   file?: string,
-  rules?: string
+  rules?: string,
+  finish: string[] = []
 ): { prompt: string; truncated: boolean } {
   const header = clip(taskHeader(t).join('\n'), 1200)
   const description = (t.description || '(нет описания)').trim()
@@ -159,6 +178,7 @@ export function agentPrompt(
       (t.chat_id ? `chat_history с dialog_id "chat${t.chat_id}" — обсуждение. ` : '') +
       'Писать в Битрикс24 без моего подтверждения не нужно.',
     ...(rules ? [rules] : []),
+    ...finish,
     ...estimateLines(t),
     ...(t.chat_id
       ? [
@@ -370,5 +390,13 @@ export function estimateNotification(e: { task_id?: number; title?: string; hour
   return {
     title: clip(`Оценка: #${e.task_id} ${e.title ?? ''}`.trim(), TITLE_MAX),
     body: `${e.hours} ч, срок ${formatDate(e.deadline)}. Поставьте его в карточке задачи.`
+  }
+}
+
+/** The notification that an agent saved the result of a task. */
+export function resultNotification(e: { task_id?: number; title?: string; text: string }): { title: string; body: string } {
+  return {
+    title: clip(`Готово: #${e.task_id} ${e.title ?? ''}`.trim(), TITLE_MAX),
+    body: clip(`${e.text.replace(/\s+/g, ' ')} Результат в карточке задачи.`, 300)
   }
 }

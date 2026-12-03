@@ -90,6 +90,20 @@
         "default": ""
       },
       {
+        "key": "reviewer",
+        "title": "Бот-ревьюер в Orca",
+        "description": "В конце работы агент просит этого бота проверить результат. Пусто — не просить.",
+        "type": "string",
+        "default": "Ревьюер"
+      },
+      {
+        "key": "reviewerHost",
+        "title": "Где живёт бот-ревьюер",
+        "description": "Имя Orca-сервера, например Mini. Пусто — на том же компьютере, где работает агент.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "moveStage",
         "title": "Менять стадию при запуске агента",
         "type": "boolean",

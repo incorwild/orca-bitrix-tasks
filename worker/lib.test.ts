@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { chatArgs, orcaCliPath } from './chat.ts'
 import { cleanBranchName } from './naming.ts'
-import { estimateNotification, linkedNotification, notifyMode, stageNames } from './lib.ts'
+import { estimateNotification, finishLines, linkedNotification, notifyMode, resultNotification, stageNames } from './lib.ts'
 import { computeLinks } from './links.ts'
 import type { Task } from '../src/protocol.ts'
 import { agentPrompt, applyChange, clip, fitList, fullTaskText, PROMPT_MAX, hasRole, notification, parseMessages, shouldNotify, SseParser, slugFromTitle, repoRules } from './lib.ts'
@@ -224,4 +224,28 @@ test('the repository rules name the base branch', () => {
   assert.match(r, /Не трогай test и master/)
   assert.match(agentPrompt(task(), [], undefined, r).prompt, /Правила репозитория/)
   assert.ok(!agentPrompt(task(), []).prompt.includes('Правила репозитория'))
+})
+
+test('the prompt ends with the review, the result and a note to the chat', () => {
+  const finish = finishLines(task(), 'Ревьюер')[0]
+  assert.match(finish, /^Когда закончишь: 1\) закоммить и запушь ветку; 2\) попроси бота «Ревьюер»/)
+  assert.ok(finish.includes('orca orchestration send --to "bot:Ревьюер" --type question'))
+  assert.ok(finish.includes('--subject "Проверь результат по задаче #42"'))
+  assert.match(finish, /3\) запиши итог через task_result \(task_id 42/)
+  assert.match(finish, /4\) одной строкой отпиши в чат задачи через task_note, что готово и проверено\.$/)
+  // The bot lives on another server than the agent's: --on names it.
+  assert.ok(finishLines(task(), 'Ревьюер', 'Mini', '')[0].includes('send --on Mini --to'))
+  assert.ok(!finishLines(task(), 'Ревьюер', 'Mini', 'Mini')[0].includes('--on'))
+  // No reviewer: no review step, the rest renumbers.
+  const none = finishLines(task(), '')[0]
+  assert.ok(!none.includes('orca orchestration') && none.includes('2) запиши итог') && none.endsWith('что готово.'))
+  assert.ok(!finishLines(task({ chat_id: 0 }), 'Ревьюер')[0].includes('task_note'))
+  const { prompt } = agentPrompt(task(), [], undefined, undefined, finishLines(task(), 'Ревьюер'))
+  assert.ok(prompt.includes('Когда закончишь:') && prompt.length <= PROMPT_MAX)
+})
+
+test('the result notification', () => {
+  const n = resultNotification({ task_id: 42, title: 'д'.repeat(300), text: 'Сделано:\napi.rb' })
+  assert.ok(n.title.startsWith('Готово: #42') && n.title.length <= 120)
+  assert.equal(n.body, 'Сделано: api.rb Результат в карточке задачи.')
 })

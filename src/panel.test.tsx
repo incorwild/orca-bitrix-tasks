@@ -300,3 +300,44 @@ test('a worktree that runs elsewhere is shown without an open button', async () 
   assert.equal(view.find({ role: 'button', text: 'Открыть worktree' }), null)
   await view.unmount()
 })
+
+test('the result block shows what the agent wrote and keeps what the person types', async () => {
+  const saved: unknown[] = []
+  const task = { ...tasks[0], chat_id: 9 }
+  const agent = { text: 'Готово: api.rb', branch: 'kits-by-buildings', by: 'agent', updated_at: '2026-12-03T10:00:00Z' }
+  const h = mockHost({
+    storage: { tasks: [task] as never, status: online as never },
+    requests: {
+      'tasks.refresh': { count: 1 },
+      'task.seen': null,
+      'links.sync': null,
+      'projects.list': [],
+      'task.detail': { task, comments: [], result: agent },
+      'result.save': (i: { text: string }) => (saved.push(i), { text: i.text, by: 'user', updated_at: '2026-12-03T11:00:00Z' })
+    }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.deepEqual(view.errors, [])
+  assert.equal(view.valueOf({ label: 'Результат' }), 'Готово: api.rb')
+  assert.ok(view.find({ text: /Записал агент · .* · ветка kits-by-buildings/ }))
+  assert.equal(view.find({ role: 'button', text: 'Сохранить результат' })?.disabled, true, 'nothing changed yet')
+  await view.type({ label: 'Результат' }, '\nПроверить на тесте')
+  await view.press({ role: 'button', text: 'Сохранить результат' })
+  assert.deepEqual(saved, [{ id: '42', text: 'Готово: api.rb\nПроверить на тесте' }])
+  assert.ok(view.find({ text: 'Результат сохранён' }))
+  assert.ok(view.find({ text: /Ваша запись/ }))
+  await view.unmount()
+})
+
+test('a task without a result offers the empty block', async () => {
+  const h = mockHost({
+    storage: { tasks: [tasks[0]] as never, status: online as never },
+    requests: { 'tasks.refresh': { count: 1 }, 'task.seen': null, 'links.sync': null, 'projects.list': [], 'task.detail': { task: tasks[0], comments: [] } }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.ok(view.find({ text: /Пока пусто: агент запишет итог/ }))
+  assert.equal(view.valueOf({ label: 'Результат' }), '')
+  await view.unmount()
+})

@@ -32,6 +32,16 @@ function fakeBridge() {
       return json({ tasks: [task42], portal: 'https://p', user_id: 54 })
     }
     if (req.url === '/task/42') return json(task42)
+    if (req.url === '/task/42/result') {
+      if (req.method === 'GET') return json({ result: { text: 'Готово: api.rb', branch: 'kits', by: 'agent', updated_at: '2026-12-03T10:00:00Z' } })
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        seen.push(`RESULT ${raw}`)
+        json({ result: { text: JSON.parse(raw).text, by: 'user', updated_at: '2026-12-03T11:00:00Z' } })
+      })
+      return
+    }
     const preview = { hours: 12, days: 2, deadline: '2026-12-03T19:00:00+03:00', can_set: true, set: false }
     if (req.url === '/task/42/estimate') return json({ estimate: { hours: 12, note: 'api' }, preview })
     if (req.url?.startsWith('/task/42/deadline')) {
@@ -605,5 +615,32 @@ test('the servers and their projects come from the Orca CLI', async () => {
     assert.deepEqual(await t.worker.request('projects.list', { environment: 'Mini' }), [{ id: 'r1', name: 'dnevnik', hostId: null }])
   } finally {
     await t.done()
+  }
+})
+
+test('an agent\'s result notifies, shows in the card and can be written by the person', async () => {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const host = mockHost({ settings: { bridgeUrl: url }, secrets: { token: TOKEN } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('the stream', bridge.connected)
+    bridge.send(1, 'task.result', { task_id: 42, title: 'Починить вход', text: 'Готово: api.rb', branch: 'kits', by: 'agent' })
+    await until('the notification', () => host.callsOf('notifications.show').length === 1)
+    const n = host.callsOf('notifications.show')[0] as { title: string; body: string }
+    assert.match(n.title, /^Готово: #42/)
+    assert.match(n.body, /Готово: api\.rb Результат в карточке задачи\./)
+    assert.deepEqual(worker.posts.at(-1), { event: 'task.changed', payload: { id: '42', kind: 'result' } })
+    assert.deepEqual((host.data().storage as any).unseen, ['42'])
+
+    const detail = await worker.request('task.detail', { id: '42' })
+    assert.equal(detail.result?.text, 'Готово: api.rb')
+    const saved = await worker.request('result.save', { id: '42', text: 'моя правка' })
+    assert.equal(saved.by, 'user')
+    assert.ok(bridge.seen.includes('RESULT {"text":"моя правка"}'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
   }
 })
