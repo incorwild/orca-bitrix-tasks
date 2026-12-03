@@ -215,6 +215,14 @@ export default async function activate(orca: OrcaWorkerApi) {
     const cfg = await config()
     const t = c.task
     const id = String(t.id)
+    if (c.kind === 'closed' && t.status !== 'deferred') {
+      // The work is over: forget where it ran (the worktree itself stays).
+      const remote = ((await orca.storage.get('remoteLinks')) as Remote | null) ?? {}
+      if (remote[id]) {
+        delete remote[id]
+        await orca.storage.set('remoteLinks', remote)
+      }
+    }
     // The bridge reports every task where the account is responsible or
     // accomplice; the list shows only the roles chosen in Settings.
     // Without role data (an older bridge) there is nothing to judge by.

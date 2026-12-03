@@ -578,7 +578,7 @@ test('an agent on another computer: its server, the base branch, a numbered name
   await chmod(cli, 0o755)
   const t = await startWith({ orcaCli: cli, baseBranch: 'origin/test' })
   try {
-    const r = await t.start({ environment: 'Mini', projectName: 'dnevnik' })
+    const r = await t.start({ environment: 'Mini', projectName: 'webapp' })
     assert.deepEqual(r, { workspaceId: 'r::/m/fix-login-entry-2', surface: 'chat' })
     const args = async (n: number) => (await readFile(`${dir}/args-${n}`, 'utf8')).split('\0').slice(0, -1)
     const first = await args(1)
@@ -591,8 +591,8 @@ test('an agent on another computer: its server, the base branch, a numbered name
     assert.ok(second[second.indexOf('--prompt') + 1].includes('рабочая ветка уже создана от origin/test'))
     assert.equal(t.host.callsOf('workspace.create').length, 0, 'never the local terminal for another computer')
     const storage = t.host.data().storage as Record<string, any>
-    assert.deepEqual(storage.remoteLinks['42'], { name: 'fix-login-entry-2', where: 'Mini', project: 'dnevnik' })
-    assert.deepEqual(storage.links['42'], [{ workspaceId: '', name: 'fix-login-entry-2', project: 'dnevnik', where: 'Mini' }])
+    assert.deepEqual(storage.remoteLinks['42'], { name: 'fix-login-entry-2', where: 'Mini', project: 'webapp' })
+    assert.deepEqual(storage.links['42'], [{ workspaceId: '', name: 'fix-login-entry-2', project: 'webapp', where: 'Mini' }])
   } finally {
     await t.done()
   }
@@ -616,13 +616,13 @@ test('the servers and their projects come from the Orca CLI', async () => {
   const cli = `${dir}/orca`
   await writeFile(
     cli,
-    `#!/bin/sh\ncase "$1 $2" in\n"environment list") echo '{"ok":true,"result":{"environments":[{"name":"Mini"},{"name":"main"}]}}';;\n"repo list") echo "{\\"ok\\":true,\\"result\\":{\\"repos\\":[{\\"id\\":\\"r1\\",\\"displayName\\":\\"dnevnik\\"}]},\\"env\\":\\"$4\\"}";;\nesac\n`
+    `#!/bin/sh\ncase "$1 $2" in\n"environment list") echo '{"ok":true,"result":{"environments":[{"name":"Mini"},{"name":"main"}]}}';;\n"repo list") echo "{\\"ok\\":true,\\"result\\":{\\"repos\\":[{\\"id\\":\\"r1\\",\\"displayName\\":\\"webapp\\"}]},\\"env\\":\\"$4\\"}";;\nesac\n`
   )
   await chmod(cli, 0o755)
   const t = await startWith({ orcaCli: cli })
   try {
     assert.deepEqual(await t.worker.request('agents.where', {}), ['Mini', 'main'])
-    assert.deepEqual(await t.worker.request('projects.list', { environment: 'Mini' }), [{ id: 'r1', name: 'dnevnik', hostId: null }])
+    assert.deepEqual(await t.worker.request('projects.list', { environment: 'Mini' }), [{ id: 'r1', name: 'webapp', hostId: null }])
   } finally {
     await t.done()
   }
@@ -652,6 +652,29 @@ test('an agent\'s result notifies, shows in the card and can be written by the p
     assert.equal(saved.by, 'user')
     assert.ok(bridge.seen.includes('RESULT {"text":"моя правка"}'))
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    bridge.close()
+  }
+})
+
+test('a closed task is forgotten as running elsewhere; a deferred one is not', async () => {
+  const bridge = fakeBridge()
+  const url = await bridge.listen()
+  const host = mockHost({
+    settings: { bridgeUrl: url },
+    secrets: { token: TOKEN },
+    storage: { remoteLinks: { '42': { name: 'kits', where: 'Mini' }, '43': { name: 'other', where: 'Mini' } } }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await until('the stream', bridge.connected)
+    const keys = () => Object.keys(((host.data().storage as Record<string, any>).remoteLinks ?? {}) as object).sort()
+    bridge.send(1, 'task.closed', ev('closed', { id: 42, title: 'x', status: 'deferred', responsible_id: 54 }, { fields: ['status'] }))
+    await until('the first event is handled', () => host.callsOf('notifications.show').length === 1)
+    assert.deepEqual(keys(), ['42', '43'], 'deferred is not finished')
+    bridge.send(2, 'task.closed', ev('closed', { id: 42, title: 'x', status: 'completed', responsible_id: 54 }, { fields: ['status'] }))
+    await until('forgotten', () => keys().join() === '43')
   } finally {
     await worker.deactivate()
     bridge.close()

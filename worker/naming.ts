@@ -54,7 +54,14 @@ export async function englishName(title: string, claudePath = ''): Promise<strin
     ? [claudePath.trim()]
     : ['claude', `${homedir()}/.local/bin/claude`, '/opt/homebrew/bin/claude', '/usr/local/bin/claude']
   for (const bin of candidates) {
-    const out = await run(bin, ['-p', '--model', 'haiku', `${PROMPT}${title.slice(0, 300)}`], 30_000)
+    // No session file, no MCP servers, no skills: a naming call leaves nothing
+    // in the person's session history and starts faster. The prompt comes last,
+    // after a flag that takes no value (--mcp-config takes a list).
+    const out = await run(
+      bin,
+      ['-p', '--model', 'haiku', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--disable-slash-commands', `${PROMPT}${title.slice(0, 300)}`],
+      30_000
+    )
     if (out === null) continue
     const name = cleanBranchName(out)
     if (name) return name

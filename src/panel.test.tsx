@@ -266,7 +266,7 @@ test('an agent can be started on a paired server, with that server\'s projects',
       'agents.where': ['Mini'],
       'projects.list': (i: { environment?: string }) => (
         asked.push(i.environment ?? ''),
-        i.environment === 'Mini' ? [{ id: 'r1', name: 'dnevnik', hostId: null }] : [{ id: 'p1', name: 'site', hostId: 'local' }]
+        i.environment === 'Mini' ? [{ id: 'r1', name: 'webapp', hostId: null }] : [{ id: 'p1', name: 'site', hostId: 'local' }]
       ),
       'task.detail': { task, comments: [] },
       'task.start': (i: unknown) => (started.push(i), { workspaceId: 'w', surface: 'chat' })
@@ -280,9 +280,9 @@ test('an agent can be started on a paired server, with that server\'s projects',
   await view.select({ label: 'Где запустить' }, 'Mini')
   assert.deepEqual(asked, ['', 'Mini'])
   assert.equal(view.valueOf({ label: 'Проект' }), 'r1')
-  assert.ok(view.find({ text: 'Создаст worktree в «dnevnik» на «Mini» и отдаст агенту задачу.' }))
+  assert.ok(view.find({ text: 'Создаст worktree в «webapp» на «Mini» и отдаст агенту задачу.' }))
   await view.press({ role: 'button', text: 'Запустить агента' })
-  assert.deepEqual(started, [{ id: '42', projectId: 'r1', projectName: 'dnevnik', hostId: null, environment: 'Mini' }])
+  assert.deepEqual(started, [{ id: '42', projectId: 'r1', projectName: 'webapp', hostId: null, environment: 'Mini' }])
   assert.ok(view.find({ text: /на «Mini», агент в чате получил задачу/ }))
   await view.unmount()
 })
@@ -290,13 +290,13 @@ test('an agent can be started on a paired server, with that server\'s projects',
 test('a worktree that runs elsewhere is shown without an open button', async () => {
   const task = { ...tasks[0], chat_id: 9 }
   const h = mockHost({
-    storage: { tasks: [task] as never, status: online as never, links: { '42': [{ workspaceId: '', name: 'kits-by-buildings', project: 'dnevnik', where: 'Mini' }] } },
+    storage: { tasks: [task] as never, status: online as never, links: { '42': [{ workspaceId: '', name: 'kits-by-buildings', project: 'webapp', where: 'Mini' }] } },
     requests: { 'tasks.refresh': { count: 1 }, 'task.seen': null, 'links.sync': null, 'agents.where': ['Mini'], 'projects.list': [], 'task.detail': { task, comments: [] } }
   })
   const view = await mount(panel, { host: h })
   await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
   assert.deepEqual(view.errors, [])
-  assert.ok(view.find({ text: 'Mini: dnevnik · kits-by-buildings' }))
+  assert.ok(view.find({ text: 'Mini: webapp · kits-by-buildings' }))
   assert.equal(view.find({ role: 'button', text: 'Открыть worktree' }), null)
   await view.unmount()
 })
