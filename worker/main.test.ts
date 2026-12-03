@@ -32,6 +32,16 @@ function fakeBridge() {
       return json({ tasks: [task42], portal: 'https://p', user_id: 54 })
     }
     if (req.url === '/task/42') return json(task42)
+    if (req.url === '/task/42/results') {
+      if (req.method === 'GET') return json({ results: [{ id: 44, created_by: 54, created_at: '2026-12-03T10:29:17+03:00', text: 'Старый' }], me: 54 })
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        seen.push(`POSTRESULT ${raw}`)
+        json({ comment_id: 777 })
+      })
+      return
+    }
     if (req.url === '/task/42/result') {
       if (req.method === 'GET') return json({ result: { text: 'Готово: api.rb', branch: 'kits', by: 'agent', updated_at: '2026-12-03T10:00:00Z' } })
       let raw = ''
@@ -635,6 +645,9 @@ test('an agent\'s result notifies, shows in the card and can be written by the p
 
     const detail = await worker.request('task.detail', { id: '42' })
     assert.equal(detail.result?.text, 'Готово: api.rb')
+    assert.equal(detail.bitrixResults?.[0].text, 'Старый')
+    assert.deepEqual(await worker.request('result.post', { id: '42', text: 'для фронта' }), { comment_id: 777 })
+    assert.ok(bridge.seen.includes('POSTRESULT {"text":"для фронта"}'))
     const saved = await worker.request('result.save', { id: '42', text: 'моя правка' })
     assert.equal(saved.by, 'user')
     assert.ok(bridge.seen.includes('RESULT {"text":"моя правка"}'))

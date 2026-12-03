@@ -32,7 +32,7 @@ import {
   type PanelContext
 } from 'orca'
 import { formatDate, statusWord } from '../worker/lib.ts'
-import type { BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail, TaskResult } from './protocol.ts'
+import type { BitrixResult, BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail, TaskResult } from './protocol.ts'
 import {
   filterTasks,
   groupComments,
@@ -194,6 +194,24 @@ async function showWorkspace(workspaceId: string) {
   } catch (e) {
     fail(message(e))
     void plugin.request('links.sync', {}).catch(() => undefined)
+  }
+}
+
+/** Writes the text into the task's own "Результат" block in Bitrix24. */
+async function postResult() {
+  const id = read(selected)
+  const text = read(resultText).trim()
+  if (!id || !text || read(resultBusy)) return
+  set(resultBusy, true)
+  set(resultNote, null)
+  try {
+    await plugin.request('result.post', { id, text })
+    set(resultNote, { id, tone: 'success', text: 'Записано в «Результат» задачи в Битриксе' })
+    if (read(selected) === id) await reload(id)
+  } catch (e) {
+    set(resultNote, { id, tone: 'danger', text: message(e) })
+  } finally {
+    set(resultBusy, false)
   }
 }
 
@@ -585,17 +603,20 @@ function Deadline({ task }: { task: Task }) {
   )
 }
 
-/** What was done: the agent writes it when it finishes; the person can add to
- *  it or write it themselves. */
+/** The brief result for the frontend: the agent writes it when it finishes;
+ *  the person can edit it and, when it is worth it, write it into the task's
+ *  own "Результат" in Bitrix24. */
 function ResultBlock({ task }: { task: Task }) {
   const id = String(task.id)
   const s = read(saved)
   const text = read(resultText)
   const changed = text.trim() !== '' && text.trim() !== (s?.text ?? '')
+  const posted = Boolean(s?.posted_at) && !changed
   const who = s ? `${s.by === 'agent' ? 'Записал агент' : 'Ваша запись'} · ${formatDate(s.updated_at)}${s.branch ? ` · ветка ${s.branch}` : ''}` : ''
+  const inBitrix = read(detail)?.bitrixResults ?? []
   return (
     <Stack gap="xs" align="stretch">
-      <Heading level={3}>Результат</Heading>
+      <Heading level={3}>Результат для фронта</Heading>
       {s ? (
         <Text muted size="xs">
           {who}
@@ -608,16 +629,44 @@ function ResultBlock({ task }: { task: Task }) {
       <Textarea
         label="Результат"
         labelHidden
-        placeholder="Что сделано, какие файлы, на что смотреть"
+        placeholder="Что изменилось для фронта: эндпоинты, поля, параметры"
         rows={5}
         maxLength={6000}
         value={text}
         onChange={(v) => set(resultText, v)}
       />
-      <Button disabled={read(resultBusy) || !changed} onPress={() => void saveResult()}>
-        {read(resultBusy) ? 'Сохраняю…' : 'Сохранить результат'}
-      </Button>
+      <Row gap="xs" wrap>
+        <Button variant="outline" disabled={read(resultBusy) || !changed} onPress={() => void saveResult()}>
+          Сохранить
+        </Button>
+        <Button
+          icon="upload"
+          disabled={read(resultBusy) || text.trim() === '' || posted}
+          onPress={() => void postResult()}
+        >
+          {posted ? 'Записано в Битрикс24' : 'Записать в Битрикс24'}
+        </Button>
+      </Row>
+      {posted && s?.posted_at ? (
+        <Text muted size="xs">
+          {`Попало в «Результат» задачи ${formatDate(s.posted_at)}.`}
+        </Text>
+      ) : null}
       <ResultLine result={read(resultNote)} id={id} />
+      {inBitrix.length > 0 ? (
+        <Collapsible key={`bitrix-results-${id}`} title={`В «Результате» задачи уже есть (${inBitrix.length})`}>
+          <Stack gap="sm">
+            {inBitrix.map((r: BitrixResult) => (
+              <Stack gap="xs" key={String(r.id)}>
+                <Text size="xs" muted>
+                  {formatDate(r.created_at)}
+                </Text>
+                <Text size="sm">{r.text}</Text>
+              </Stack>
+            ))}
+          </Stack>
+        </Collapsible>
+      ) : null}
     </Stack>
   )
 }

@@ -4,7 +4,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { BridgeStatus, Estimate, Links, Project, Proposal, Task, TaskResult } from '../src/protocol.ts'
+import type { BitrixResult, BridgeStatus, Estimate, Links, Project, Proposal, Task, TaskResult } from '../src/protocol.ts'
 import {
   agentPrompt,
   applyChange,
@@ -382,8 +382,25 @@ export default async function activate(orca: OrcaWorkerApi) {
         ? { hours: p.estimate.hours, preview: p.preview, ...(p.estimate.note ? { note: p.estimate.note } : {}) }
         : undefined
     const res = await api<{ result: TaskResult | null }>(`/task/${encodeURIComponent(id)}/result`).catch(() => null)
-    return { task, comments, ...(proposal ? { proposal } : {}), ...(res?.result ? { result: res.result } : {}) }
+    // What the task's own result block in Bitrix24 holds (an older bridge: nothing).
+    const bx = await api<{ results: BitrixResult[] }>(`/task/${encodeURIComponent(id)}/results`).catch(() => null)
+    return {
+      task,
+      comments,
+      ...(proposal ? { proposal } : {}),
+      ...(res?.result ? { result: res.result } : {}),
+      ...(bx?.results?.length ? { bitrixResults: bx.results } : {})
+    }
   })
+
+  // Only a press in the panel reaches this; agents have no tool for it.
+  orca.panels.handle('result.post', async ({ id, text }) =>
+    api<{ comment_id: number }>(`/task/${encodeURIComponent(id)}/results`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    })
+  )
 
   // The person's own words for the result block.
   orca.panels.handle('result.save', async ({ id, text }) => {

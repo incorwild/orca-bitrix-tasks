@@ -42,7 +42,7 @@ export type BridgeStatus = {
 
 export type Comment = { id: number; author: string; text: string; date: string; system: boolean }
 
-export type TaskDetail = { task: Task; comments: Comment[]; proposal?: Proposal; result?: TaskResult }
+export type TaskDetail = { task: Task; comments: Comment[]; proposal?: Proposal; result?: TaskResult; bitrixResults?: BitrixResult[] }
 
 /** An Orca worktree where a task is being worked on. */
 /** workspaceId is empty for a worktree this Orca does not list (it runs on `where`). */
@@ -61,7 +61,10 @@ export type Estimate = {
 }
 
 /** What was done for a task: the agent's summary, which the person can edit. */
-export type TaskResult = { text: string; branch?: string; by: 'agent' | 'user'; updated_at: string }
+export type TaskResult = { text: string; branch?: string; by: 'agent' | 'user'; updated_at: string; posted_at?: string }
+
+/** An entry of the task's own "Результат" block in Bitrix24. */
+export type BitrixResult = { id: number; created_by: number; created_at: string; text: string }
 
 /** An agent's estimate waiting for the person to set the deadline. */
 export type Proposal = { hours: number; note?: string; preview: Estimate }
@@ -85,6 +88,8 @@ declare module 'orca' {
     'agents.where': { input: Record<string, never>; output: string[] }
     'links.sync': { input: Record<string, never>; output: null }
     'result.save': { input: { id: string; text: string }; output: TaskResult }
+    /** Writes the text into the task's own result block in Bitrix24. */
+    'result.post': { input: { id: string; text: string }; output: { comment_id: number } }
     'workspace.show': { input: { workspaceId: string }; output: null }
     'task.reply': { input: { id: string; text: string }; output: null }
     'deadline.preview': { input: { id: string; hours: number }; output: Estimate }

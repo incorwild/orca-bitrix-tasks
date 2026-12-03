@@ -231,14 +231,14 @@ test('the prompt ends with the review, the result and a note to the chat', () =>
   assert.match(finish, /^Когда закончишь: 1\) закоммить и запушь ветку; 2\) попроси бота «Ревьюер»/)
   assert.ok(finish.includes('orca orchestration send --to "bot:Ревьюер" --type question'))
   assert.ok(finish.includes('--subject "Проверь результат по задаче #42"'))
-  assert.match(finish, /3\) запиши итог через task_result \(task_id 42/)
-  assert.match(finish, /4\) одной строкой отпиши в чат задачи через task_note, что готово и проверено\.$/)
+  assert.match(finish, /3\) запиши краткий результат для фронтенда через task_result \(task_id 42/)
+  assert.match(finish, /4\) одной строкой отпиши в чат задачи через task_note, что готово, в какой ветке и что ревью пройдено\.$/)
   // The bot lives on another server than the agent's: --on names it.
   assert.ok(finishLines(task(), 'Ревьюер', 'Mini', '')[0].includes('send --on Mini --to'))
   assert.ok(!finishLines(task(), 'Ревьюер', 'Mini', 'Mini')[0].includes('--on'))
   // No reviewer: no review step, the rest renumbers.
   const none = finishLines(task(), '')[0]
-  assert.ok(!none.includes('orca orchestration') && none.includes('2) запиши итог') && none.endsWith('что готово.'))
+  assert.ok(!none.includes('orca orchestration') && none.includes('2) запиши краткий результат для фронтенда') && none.endsWith('что готово, в какой ветке.'))
   assert.ok(!finishLines(task({ chat_id: 0 }), 'Ревьюер')[0].includes('task_note'))
   const { prompt } = agentPrompt(task(), [], undefined, undefined, finishLines(task(), 'Ревьюер'))
   assert.ok(prompt.includes('Когда закончишь:') && prompt.length <= PROMPT_MAX)

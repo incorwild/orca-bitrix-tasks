@@ -321,9 +321,9 @@ test('the result block shows what the agent wrote and keeps what the person type
   assert.deepEqual(view.errors, [])
   assert.equal(view.valueOf({ label: 'Результат' }), 'Готово: api.rb')
   assert.ok(view.find({ text: /Записал агент · .* · ветка kits-by-buildings/ }))
-  assert.equal(view.find({ role: 'button', text: 'Сохранить результат' })?.disabled, true, 'nothing changed yet')
+  assert.equal(view.find({ role: 'button', text: 'Сохранить' })?.disabled, true, 'nothing changed yet')
   await view.type({ label: 'Результат' }, '\nПроверить на тесте')
-  await view.press({ role: 'button', text: 'Сохранить результат' })
+  await view.press({ role: 'button', text: 'Сохранить' })
   assert.deepEqual(saved, [{ id: '42', text: 'Готово: api.rb\nПроверить на тесте' }])
   assert.ok(view.find({ text: 'Результат сохранён' }))
   assert.ok(view.find({ text: /Ваша запись/ }))
@@ -339,5 +339,54 @@ test('a task without a result offers the empty block', async () => {
   await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
   assert.ok(view.find({ text: /Пока пусто: агент запишет итог/ }))
   assert.equal(view.valueOf({ label: 'Результат' }), '')
+  await view.unmount()
+})
+
+test('the result goes into the task\'s own result block only by a press, and what is there is shown', async () => {
+  const posted: unknown[] = []
+  const task = { ...tasks[0], chat_id: 9 }
+  const agent = { text: 'GET /menu: building_id', by: 'agent', updated_at: '2026-12-03T10:00:00Z' }
+  const h = mockHost({
+    storage: { tasks: [task] as never, status: online as never },
+    requests: {
+      'tasks.refresh': { count: 1 },
+      'task.seen': null,
+      'links.sync': null,
+      'projects.list': [],
+      'task.detail': {
+        task,
+        comments: [],
+        result: agent,
+        bitrixResults: [{ id: 44, created_by: 54, created_at: '2026-12-03T10:29:17+03:00', text: 'Старый результат\nс двумя строками' }]
+      },
+      'result.post': (i: unknown) => (posted.push(i), { comment_id: 777 })
+    }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(posted, [], 'opening a card writes nothing')
+  assert.ok(view.find({ type: 'Collapsible', label: 'В «Результате» задачи уже есть (1)' }))
+  await view.press({ role: 'button', text: 'Записать в Битрикс24' })
+  assert.deepEqual(posted, [{ id: '42', text: 'GET /menu: building_id' }])
+  assert.ok(view.find({ text: 'Записано в «Результат» задачи в Битриксе' }))
+  await view.unmount()
+})
+
+test('a result already written shows as written until the text changes', async () => {
+  const task = { ...tasks[0], chat_id: 9 }
+  const written = { text: 'GET /menu', by: 'user', updated_at: '2026-12-03T10:00:00Z', posted_at: '2026-12-03T10:05:00Z' }
+  const h = mockHost({
+    storage: { tasks: [task] as never, status: online as never },
+    requests: { 'tasks.refresh': { count: 1 }, 'task.seen': null, 'links.sync': null, 'projects.list': [], 'task.detail': { task, comments: [], result: written }, 'result.save': { ...written, text: 'GET /menu 2', posted_at: undefined } }
+  })
+  const view = await mount(panel, { host: h })
+  await view.press({ type: 'ListItem', label: '#42 Починить вход в ЛК' })
+  const button = () => view.find({ role: 'button', text: /в Битрикс24/ })
+  assert.equal(button()?.text, 'Записано в Битрикс24')
+  assert.equal(button()?.disabled, true)
+  await view.type({ label: 'Результат' }, ' и ещё')
+  assert.equal(button()?.text, 'Записать в Битрикс24')
+  assert.equal(button()?.disabled, false)
   await view.unmount()
 })
