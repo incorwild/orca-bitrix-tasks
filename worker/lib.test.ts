@@ -249,3 +249,30 @@ test('the result notification', () => {
   assert.ok(n.title.startsWith('Готово: #42') && n.title.length <= 120)
   assert.equal(n.body, 'Сделано: api.rb Результат в карточке задачи.')
 })
+
+test('checklists reach the prompt (open points) and the full text (all)', () => {
+  const task = {
+    id: 7,
+    title: 'T',
+    status: 'pending',
+    url: 'u',
+    description: 'd',
+    checklists: [
+      { title: 'Чек-лист 1', done: false, items: [{ title: 'сделано', done: true }, { title: 'осталось', done: false }] }
+    ]
+  }
+  const { prompt, truncated } = agentPrompt(task, [])
+  assert.match(prompt, /выполнено 1 из 2/)
+  assert.match(prompt, /- \[ \] осталось/)
+  assert.doesNotMatch(prompt, /сделано/)
+  assert.equal(truncated, false)
+  assert.match(fullTaskText(task, []), /- \[x\] сделано/)
+
+  const many = Array.from({ length: 300 }, (_, i) => ({ title: `пункт номер ${i} `.repeat(3), done: false }))
+  const long = agentPrompt({ ...task, checklists: [{ title: 'L', done: false, items: many }] }, [])
+  assert.ok(long.prompt.length <= PROMPT_MAX)
+  assert.equal(long.truncated, true)
+  assert.match(long.prompt, /task_get/)
+
+  assert.match(agentPrompt({ ...task, checklists: undefined, checklist_error: 'x' }, []).prompt, /прочитать не удалось/)
+})

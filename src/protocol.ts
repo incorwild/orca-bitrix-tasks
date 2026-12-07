@@ -29,7 +29,13 @@ export type Task = {
   stage?: string
   /** Plain text; the stored list leaves it out. */
   description?: string
+  /** Of a single task only: each top item is a checklist with its points. */
+  checklists?: CheckItem[]
+  /** The checklists could not be read (they may exist). */
+  checklist_error?: string
 }
+
+export type CheckItem = { title: string; done: boolean; important?: boolean; items?: CheckItem[] }
 
 /** Connection state the worker keeps in storage under `status`. */
 export type BridgeStatus = {

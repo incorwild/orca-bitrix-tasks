@@ -19,7 +19,9 @@ function host(status: unknown, extra: Record<string, unknown> = {}) {
       'task.seen': null,
       'links.sync': null,
       'task.detail': {
-        task: { ...tasks[0], description: 'Форма входа падает с **500**.', creator: 'Анна' },
+        task: { ...tasks[0], description: 'Форма входа падает с **500**.', creator: 'Анна',
+          checklists: [{ title: 'Чек-лист 1', done: false, items: [{ title: 'проверить', done: false }, { title: 'готово', done: true }] }]
+        },
         comments: [
           { id: 1, author: 'Битрикс24', text: 'Срок изменён', date: '', system: true },
           { id: 2, author: 'Иван', text: 'Логи в приложении', date: '2026-11-30T10:00:00+03:00', system: false }
@@ -83,6 +85,8 @@ test('opens a task card and takes it into work', async () => {
   assert.ok(view.find({ text: 'Форма входа падает с **500**.' }) || view.find({ type: 'Markdown' }))
   assert.ok(view.find({ text: /Анна/ }))
   assert.ok(view.find({ type: 'Collapsible', label: 'Комментарии (1)' }), 'system notices are not comments')
+  assert.ok(view.find({ type: 'Collapsible', label: 'Чек-листы (1/2)' }), 'checklists with their count')
+  assert.ok(view.find({ text: '☐ проверить' }))
   assert.equal(view.valueOf({ label: 'Проект' }), 'p1')
   await view.select({ label: 'Проект' }, 'p2')
   assert.ok(view.find({ text: /Создаст worktree в «api»/ }), 'says where before the press')

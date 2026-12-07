@@ -1,4 +1,4 @@
-import type { Comment, Task } from './protocol.ts'
+import type { CheckItem, Comment, Task } from './protocol.ts'
 
 export type View = 'active' | 'queue' | 'in_progress' | 'overdue' | 'review'
 
@@ -80,4 +80,24 @@ export function stageLine(r: { stage?: string; previous?: string; note?: string 
 export function parseHours(text: string): number | null {
   const n = Number(text.trim().replace(',', '.'))
   return text.trim() !== '' && Number.isFinite(n) && n > 0 && n <= 1000 ? n : null
+}
+
+/** The points of the checklists (their headings are not points), nested ones too. */
+export function checkCount(lists: CheckItem[]): { done: number; total: number } {
+  let done = 0
+  let total = 0
+  const walk = (items: CheckItem[]) => {
+    for (const it of items) {
+      total++
+      if (it.done) done++
+      walk(it.items ?? [])
+    }
+  }
+  for (const list of lists) walk(list.items ?? [])
+  return { done, total }
+}
+
+/** A checklist's points in order, with their nesting depth. */
+export function checkRows(items: CheckItem[], depth = 0): { item: CheckItem; depth: number }[] {
+  return items.flatMap((item) => [{ item, depth }, ...checkRows(item.items ?? [], depth + 1)])
 }

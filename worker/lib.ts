@@ -1,5 +1,6 @@
 // Pure helpers of the worker, kept apart so tests run them without Orca.
-import type { Comment, Task } from '../src/protocol.ts'
+import { checkCount, checkRows } from '../src/view.ts'
+import type { CheckItem, Comment, Task } from '../src/protocol.ts'
 
 /** One Server-Sent Event. */
 export type SseEvent = { id?: string; event: string; data: string }
@@ -101,12 +102,32 @@ export function clip(s: string, max: number): string {
  *  when they do not fit in the prompt. */
 export function fullTaskText(t: Task, comments: Comment[]): string {
   const lines = [...taskHeader(t), '', 'Описание:', (t.description || '(нет описания)').trim()]
+  lines.push(...checklistText(t, false))
   const human = comments.filter((c) => !c.system)
   if (human.length) {
     lines.push('', 'Комментарии в чате задачи:')
     for (const c of human) lines.push('', `${c.author}, ${formatDate(c.date)}:`, c.text)
   }
   return lines.join('\n') + '\n'
+}
+
+/** The checklists as text, empty when there are none. With openOnly the done
+ *  points are left out (a done point with an open one under it stays). */
+function checklistText(t: Task, openOnly: boolean): string[] {
+  if (t.checklist_error) return ['', 'Чек-листы задачи прочитать не удалось: проверь task_get или саму задачу.']
+  const lists = t.checklists ?? []
+  if (!lists.length) return []
+  const { done, total } = checkCount(lists)
+  const hasOpen = (it: CheckItem): boolean => !it.done || (it.items ?? []).some(hasOpen)
+  const out = ['', `Чек-листы (выполнено ${done} из ${total}${openOnly && done ? ', ниже только невыполненное' : ''}):`]
+  for (const list of lists) {
+    const rows = checkRows(list.items ?? []).filter(({ item }) => !openOnly || hasOpen(item))
+    if (!rows.length) continue
+    out.push(`${list.title}:`)
+    for (const { item, depth } of rows)
+      out.push(`${'  '.repeat(depth)}- [${item.done ? 'x' : ' '}] ${item.important ? '(важно) ' : ''}${item.title.replace(/\s+/g, ' ')}`)
+  }
+  return out
 }
 
 function taskHeader(t: Task): string[] {
@@ -192,9 +213,13 @@ export function agentPrompt(
     : 'Описание и комментарии здесь сокращены: полный текст даёт task_get.'
 
   const commentsTitle = 'Последние комментарии в чате задачи:'
+  // The open points are often the work itself: they get their room first.
+  const allChecks = checklistText(t, true).join('\n')
   // Section titles, blank lines and the note about cutting.
   const frame = header.length + footer.length + cutNote.length + commentsTitle.length + 'Описание:'.length + 12
-  const room = Math.max(0, PROMPT_MAX - frame)
+  const free = Math.max(0, PROMPT_MAX - frame)
+  const checks = allChecks ? clip(allChecks, Math.floor(free * 0.5)) : ''
+  const room = Math.max(0, free - checks.length - 1)
 
   // Newest first until their share is used up; the description may leave more.
   const share = Math.max(Math.floor(room * 0.4), room - description.length)
@@ -207,9 +232,11 @@ export function agentPrompt(
   }
   const body = clip(description, room - used)
   const truncated =
+    checks !== allChecks ||
     body !== description || kept.length < human.length || human.slice(-10).some((c) => c.text.length > 500)
 
   const lines = [header, '', 'Описание:', body]
+  if (checks) lines.push(checks)
   if (kept.length) lines.push('', commentsTitle, ...kept)
   if (truncated) lines.push('', cutNote)
   lines.push('', footer)

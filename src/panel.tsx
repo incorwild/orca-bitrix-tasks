@@ -33,7 +33,7 @@ import {
 } from 'orca'
 import { formatDate, statusWord } from '../worker/lib.ts'
 import type { BitrixResult, BridgeStatus, Comment, Estimate, Links, Project, Proposal, Task, TaskDetail, TaskResult } from './protocol.ts'
-import {
+import { checkCount, checkRows,
   filterTasks,
   groupComments,
   isLong,
@@ -764,6 +764,36 @@ function Description({ task }: { task: Task }) {
   )
 }
 
+function Checklists({ task }: { task: Task }) {
+  if (task.checklist_error)
+    return (
+      <Text size="sm" muted>
+        Чек-листы прочитать не удалось: {task.checklist_error}
+      </Text>
+    )
+  const lists = task.checklists ?? []
+  if (!lists.length) return null
+  const { done, total } = checkCount(lists)
+  return (
+    <Collapsible key={`checklists-${task.id}`} title={`Чек-листы (${done}/${total})`} defaultOpen={total > done && total <= 10}>
+      <Stack gap="sm">
+        {lists.map((list, i) => (
+          <Stack gap="xs" key={`list-${i}`}>
+            <Text size="xs" muted>
+              {list.title}
+            </Text>
+            {checkRows(list.items ?? []).map(({ item, depth }, j) => (
+              <Text size="sm" muted={item.done} key={`point-${j}`}>
+                {`${'— '.repeat(depth)}${item.done ? '☑' : '☐'} ${item.important ? '❗ ' : ''}${item.title}`}
+              </Text>
+            ))}
+          </Stack>
+        ))}
+      </Stack>
+    </Collapsible>
+  )
+}
+
 function Comments({ taskId, comments }: { taskId: number; comments: Comment[] }) {
   const groups = groupComments(comments)
   return (
@@ -852,6 +882,7 @@ function TaskCard() {
       <ResultBlock task={t} />
       <Separator />
       <Description task={t} />
+      <Checklists task={t} />
       <Comments taskId={t.id} comments={d.comments.filter((c) => !c.system).slice(-15)} />
       {t.chat_id ? <Reply /> : null}
     </Stack>
